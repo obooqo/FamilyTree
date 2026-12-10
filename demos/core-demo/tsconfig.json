@@ -1,0 +1,9 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    // demo 直接 console.log 输出，不引入 @types/node，用 DOM 的 console 定义即可
+    "lib": ["ES2023", "DOM"]
+  },
+  "include": ["src"]
+}

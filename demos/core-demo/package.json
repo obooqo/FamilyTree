@@ -1,0 +1,13 @@
+{
+  "name": "@familytree/demo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "tsx src/index.ts"
+  },
+  "dependencies": {
+    "@familytree/core": "workspace:*",
+    "tsx": "^4.20.6"
+  }
+}
