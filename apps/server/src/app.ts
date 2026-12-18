@@ -4,10 +4,12 @@ import { AppError } from './db/pool.js';
 import { attachUser } from './lib/auth.js';
 import { config } from './config.js';
 import { authRoutes } from './routes/auth.js';
+import { accountRoutes } from './routes/account.js';
 import { healthRoutes } from './routes/health.js';
 import { matchingRoutes } from './routes/matching.js';
 import { personRoutes } from './routes/persons.js';
 import { relationRoutes } from './routes/relations.js';
+import { shareRoutes } from './routes/share.js';
 import { treeRoutes } from './routes/trees.js';
 import { treeLinkRoutes } from './routes/tree-links.js';
 
@@ -93,11 +95,14 @@ export async function buildApp() {
 
   await app.register(healthRoutes);
   await app.register(authRoutes, { prefix: config.apiPrefix });
+  await app.register(accountRoutes, { prefix: config.apiPrefix });
   await app.register(treeRoutes, { prefix: config.apiPrefix });
   await app.register(personRoutes, { prefix: config.apiPrefix });
   await app.register(relationRoutes, { prefix: config.apiPrefix });
   await app.register(matchingRoutes, { prefix: config.apiPrefix });
   await app.register(treeLinkRoutes, { prefix: config.apiPrefix });
+  // 只读分享：匿名可访问，路由内部只返回公开投影
+  await app.register(shareRoutes, { prefix: config.apiPrefix });
 
   return app;
 }

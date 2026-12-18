@@ -29,21 +29,24 @@ export function utcNow(offsetMinutes = 0): string {
 interface SessionPayload {
   uid: string;
   exp: number;
+  /** 密码版本号：改密/重置密码后 +1，旧会话立即失效 */
+  pv: number;
 }
 
 /** 签发 session token：payload.signature（HMAC-SHA256） */
-export function signSession(userId: string, ttlHours = 24 * 7): string {
+export function signSession(userId: string, pwVersion: number, ttlHours = 24 * 7): string {
   const payload: SessionPayload = {
     uid: userId,
     exp: Date.now() + ttlHours * 3600_000,
+    pv: pwVersion,
   };
   const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
   const sig = createHmac('sha256', config.sessionSecret).update(body).digest('base64url');
   return `${body}.${sig}`;
 }
 
-/** 校验 session token，返回 userId 或 null */
-export function verifySession(token: string): string | null {
+/** 校验 session token；返回 userId 与签发时的密码版本，或 null */
+export function verifySession(token: string): { userId: string; pwVersion: number } | null {
   const idx = token.lastIndexOf('.');
   if (idx <= 0) return null;
   const body = token.slice(0, idx);
@@ -60,8 +63,9 @@ export function verifySession(token: string): string | null {
   try {
     const payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as SessionPayload;
     if (typeof payload.uid !== 'string' || typeof payload.exp !== 'number') return null;
+    if (typeof payload.pv !== 'number' || !Number.isInteger(payload.pv)) return null;
     if (payload.exp < Date.now()) return null;
-    return payload.uid;
+    return { userId: payload.uid, pwVersion: payload.pv };
   } catch {
     return null;
   }

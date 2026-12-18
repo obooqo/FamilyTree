@@ -51,24 +51,65 @@ async function request<T>(
 
 export const api = {
   // 认证
-  register: (email: string, password: string, displayName?: string) =>
-    request<{ ok: boolean; user: { id: string; email: string; displayName: string | null } }>(
-      'POST',
-      '/auth/register',
-      { email, password, displayName },
-    ),
+  register: (email: string, password: string, displayName: string | undefined, agree: boolean) =>
+    request<{ pending: boolean; sent: boolean; devLink?: string }>('POST', '/auth/register', {
+      email,
+      password,
+      displayName,
+      agree,
+    }),
   login: (email: string, password: string) =>
     request<{ ok: boolean; user: { id: string; email: string; displayName: string | null } }>(
       'POST',
       '/auth/login',
       { email, password },
     ),
-  requestMagicLink: (email: string) =>
-    request<{ sent: boolean; devLink?: string }>('POST', '/auth/magic-link', { email }),
+  requestMagicLink: (email: string, agree: boolean) =>
+    request<{ sent: boolean; devLink?: string }>('POST', '/auth/magic-link', { email, agree }),
   verifyToken: (token: string) =>
     request<{ ok: boolean; email: string }>('POST', '/auth/verify', { token }),
+  forgotPassword: (email: string) =>
+    request<{ sent: boolean; devLink?: string }>('POST', '/auth/forgot-password', { email }),
+  resetPassword: (token: string, password: string) =>
+    request<{ ok: boolean; user: { id: string; email: string; displayName: string | null } }>(
+      'POST',
+      '/auth/reset-password',
+      { token, password },
+    ),
+  changePassword: (currentPassword: string, newPassword: string) =>
+    request<{ ok: boolean; user: { id: string; email: string; displayName: string | null } }>(
+      'POST',
+      '/auth/change-password',
+      { currentPassword, newPassword },
+    ),
   me: () => request<{ id: string; email: string; displayName: string | null }>('GET', '/auth/me'),
   logout: () => request<{ ok: boolean }>('POST', '/auth/logout'),
+  /** 导出账号数据：走 fetch 拿 blob 并触发浏览器下载 */
+  downloadAccountExport: async (): Promise<void> => {
+    const res = await fetch('/api/account/export', { credentials: 'include' });
+    if (!res.ok) {
+      const text = await res.text();
+      let data: ApiError | null = null;
+      try { data = JSON.parse(text) as ApiError; } catch { data = null; }
+      throw new ApiRequestError(data?.error ?? 'UNKNOWN', data?.message ?? `导出失败（${res.status}）`, res.status);
+    }
+    const blob = await res.blob();
+    const cd = res.headers.get('content-disposition') ?? '';
+    const m = /filename="([^"]+)"/.exec(cd);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = m?.[1] ?? 'familytree-export.json';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
+  deleteAccount: (password: string, confirmText: string) =>
+    request<{ ok: boolean; deletedTrees: number; deletedPersons: number }>('POST', '/account/delete', {
+      password,
+      confirmText,
+    }),
 
   // 树
   listTrees: () =>
@@ -92,6 +133,12 @@ export const api = {
       'DELETE',
       `/persons/${personId}${cascade ? '?cascade=1' : ''}`,
     ),
+
+  /** 上传/更换人物头像：image 为客户端裁好的 240×240 JPEG dataURL */
+  uploadPersonPhoto: (personId: string, image: string) =>
+    request<{ ok: boolean; photoUrl: string }>('PUT', `/persons/${personId}/photo`, { image }),
+  deletePersonPhoto: (personId: string) =>
+    request<{ ok: boolean }>('DELETE', `/persons/${personId}/photo`),
 
   // 关系
   listRelations: (treeId: string) =>
@@ -141,7 +188,42 @@ export const api = {
     request<{ ok: boolean }>('POST', `/link-events/${eventId}/accept`, { treeId }),
   ignoreLinkEvent: (eventId: string, treeId: string) =>
     request<{ ok: boolean }>('POST', `/link-events/${eventId}/ignore`, { treeId }),
+
+  // 只读分享
+  getTreeShare: (treeId: string) =>
+    request<{ share: TreeShareDto | null }>('GET', `/trees/${treeId}/share`),
+  createTreeShare: (treeId: string, expiresInDays?: number | null) =>
+    request<{ share: TreeShareDto }>('POST', `/trees/${treeId}/share`, { expiresInDays }),
+  revokeTreeShare: (treeId: string) =>
+    request<{ ok: boolean; revoked: number }>('DELETE', `/trees/${treeId}/share`),
+  /** 匿名只读：凭分享 token 拉公开投影 */
+  getShare: (token: string) =>
+    request<PublicShareDto>('GET', `/share/${encodeURIComponent(token)}`),
 };
+
+export interface TreeShareDto {
+  token: string;
+  createdAt: string;
+  expiresAt: string | null;
+}
+
+/** 分享视图的公开人物字段：服务端只返回这些，不含电话/住址/邮箱/简介/备注 */
+export interface PublicPersonDto {
+  id: string;
+  name: string;
+  birthYear: number;
+  birthMonth: number | null;
+  nativePlace: string;
+  gender: 'male' | 'female' | 'unknown';
+  alive: boolean;
+  spouses: SpouseDto[];
+}
+
+export interface PublicShareDto {
+  tree: { title: string };
+  persons: PublicPersonDto[];
+  relations: RelationDto[];
+}
 
 export interface TreeMatchStatusDto {
   treeId: string;
@@ -211,6 +293,8 @@ export interface PersonDto {
   bio: string | null;
   /** 联系电话（可选，仅本树可见） */
   phone: string | null;
+  /** 人物头像地址（240×240 JPEG，需登录且有该树读权限）；未设置时为 null */
+  photoUrl: string | null;
   /** 在世 true / 离世 false */
   alive: boolean;
   note: string | null;

@@ -6,6 +6,8 @@ import MessageThread from './MessageThread.js';
 interface CandidatePanelProps {
   candidates: CandidateDto[];
   onChanged: () => void;
+  /** clues=我搜出的线索（可融合+等待对方）；requests=别人请求与我融合（待办事宜用） */
+  variant?: 'clues' | 'requests';
 }
 
 type Group = 'awaiting' | 'waiting' | 'open';
@@ -22,7 +24,7 @@ const GROUP_TITLE: Record<Group, string> = {
   open: '可融合的族谱（始祖位置可能重合）',
 };
 
-export default function CandidatePanel({ candidates, onChanged }: CandidatePanelProps) {
+export default function CandidatePanel({ candidates, onChanged, variant = 'clues' }: CandidatePanelProps) {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -49,7 +51,7 @@ export default function CandidatePanel({ candidates, onChanged }: CandidatePanel
         }
       } else {
         await api.dismissCandidate(c.id);
-        setNotice('已忽略，这条不再出现在你的列表；再点「寻找族人」可以找回来');
+        setNotice('已忽略，这条不再出现在你的列表；再点「刷新」可以找回来');
       }
       onChanged();
     } catch (e) {
@@ -59,20 +61,23 @@ export default function CandidatePanel({ candidates, onChanged }: CandidatePanel
     }
   };
 
-  if (candidates.length === 0) {
-    return (
-      <p className="px-1 py-6 text-center text-xs text-slate-400">
-        暂无匹配候选。录入更多人物后，点上方「寻找族人」再比一次。
-      </p>
-    );
-  }
-
-  const groups: Group[] = ['awaiting', 'waiting', 'open'];
+  const groups: Group[] = variant === 'requests' ? ['awaiting'] : ['waiting', 'open'];
   const buckets: Record<Group, CandidateDto[]> = {
     awaiting: candidates.filter((c) => groupOf(c) === 'awaiting'),
     waiting: candidates.filter((c) => groupOf(c) === 'waiting'),
     open: candidates.filter((c) => groupOf(c) === 'open'),
   };
+
+  // 融合请求视图：没有待我拍板的请求时整块不渲染，空态由「待办事宜」统一给出
+  if (variant === 'requests' && buckets.awaiting.length === 0) return null;
+
+  if (variant === 'clues' && buckets.waiting.length + buckets.open.length === 0) {
+    return (
+      <p className="px-1 py-6 text-center text-xs text-slate-400">
+        暂无族人线索。录入更多人物后，点上方「刷新」比一次。
+      </p>
+    );
+  }
 
   return (
     <div className="space-y-4">

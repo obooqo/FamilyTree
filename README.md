@@ -7,7 +7,7 @@ Web 版族谱系统。核心模型：**事实持久化，匹配按需触发，�
 - 双方同意后，两棵树的全部内容互相复制进对方，融合成一棵大树
 - **没有独立存在的共识树**：融合结果直接写进各自的树，界面上只有一棵树
 - 枝与枝之间不做逐人比对；明知会出现同名人物并排，用来源族谱角标区分
-- **比对由用户发起**：点一次「寻找族人」跑一遍全库，每天一次，不做后台自动撮合
+- **比对由用户发起**：在「族人线索」面板点「刷新」跑一遍全库，每棵树每天一次，不做后台自动撮合
 
 ## 目录结构
 
@@ -59,7 +59,7 @@ pnpm --filter @familytree/web dev
 | `same_as_links` | 已确认的同一人链接，是融合组的边 |
 | `block_keys` | 姓名/拼音分块倒排索引，替代 pg_trgm |
 | `components` | same-as 分量的物化结果 |
-| `candidates` | 匹配候选；`scope = root` 表示树级融合候选，`chain_verified` 表示关系链印证 |
+| `candidates` | 匹配候选落库表；前端按发起人拆分：「族人线索」展示我搜出的（可融合+等待对方），「待办事宜」收纳别人发起的融合请求。`scope = root` 表示树级融合候选，`chain_verified` 表示关系链印证 |
 | `candidate_consents` | 跨账号双方确认记录 |
 | `messages` | 候选内私信 |
 | `tree_forks` | 已落地的融合复制记录，保证同一对树只复制一次 |
@@ -76,20 +76,35 @@ pnpm --filter @familytree/web dev
 
 **正门是邮箱 + 密码**：登录页两个页签——
 
-- 注册：邮箱 + 密码（8–128 位）+ 可选昵称，`POST /auth/register`，建号即登录（201）
+- 注册：邮箱 + 密码（8–128 位）+ 可选昵称 + 必须勾选同意《用户协议》和《隐私政策》，`POST /auth/register`（`agree:true`，服务端强制校验）；不直接建号，先往邮箱发验证链接，点链接调 `POST /auth/verify` 后才建号（或为无密码老账号补上密码）并登录，同时写入 `user_consents` 同意留痕（协议版本、时间、IP）
 - 登录：邮箱 + 密码，`POST /auth/login`
 - 密码存 `users.password_hash`，格式 `scrypt$salt$hash`（node 内置 `scryptSync`，随机 16 字节盐，64 字节输出；校验用 `timingSafeEqual`）。**不存明文，也不存可逆摘要**
 - 登录失败一律回"邮箱或密码不正确"（401），不区分"没这个邮箱"和"密码错"，不给账号探测留口子
-- 限流：同一邮箱 10 分钟 8 次、同一 IP 10 分钟 30 次；注册按 IP 10 分钟 20 次
-- 邮箱已注册再注册回 409 `EMAIL_TAKEN`
-- 老账号（只走过魔法链接、还没密码）可以在注册页直接设密码**认领同一个账号**，不会多出一个重号
+- 限流：同一邮箱 10 分钟 8 次、同一 IP 10 分钟 30 次；注册按 IP 10 分钟 20 次、同一邮箱 10 分钟 3 次
+- 邮箱已注册（已有密码）再注册回 409 `EMAIL_TAKEN`
+- 老账号（只走过魔法链接、还没密码）走注册流程、**点开验证链接后**给同一个账号补上密码，不会多出一个重号；未验证前不改任何账号
+- 待激活的注册信息（密码哈希、昵称）暂存在 `login_tokens` 的 `purpose='register'` 行，验证前 `users` 表里不会出现这个邮箱，别人无法抢先「认领」
 
 **备用通道仍是邮箱一次性链接**（忘了密码、或不想设密码时用，页面底部折叠区）：填邮箱 → 收到链接 → 点开即登录，首次登录自动建号（`findOrCreateUser`）。
 
-- 令牌一次性，消费即作废；有效期默认 15 分钟（`MAGIC_LINK_TTL_MINUTES`）
+- 令牌一次性，消费即作废（`UPDATE ... WHERE consumed_at IS NULL` 原子消费，并发也只成功一次）；有效期默认 15 分钟（`MAGIC_LINK_TTL_MINUTES`）
 - 同一邮箱重复申请会作废旧令牌再签发新的，不会堆一堆有效链接
 - 链接指向前端 `/?token=...`，由前端读取参数调 `POST /auth/verify`，成功后下发 HMAC 签名会话 cookie
 - 申请限流：同一邮箱 10 分钟 3 次、同一 IP 10 次（`MAGIC_LINK_PER_EMAIL` / `MAGIC_LINK_PER_IP` / `MAGIC_LINK_WINDOW_MINUTES`），超限 429
+
+**上线安全开关**（`.env`）：
+
+- `NODE_ENV=production`：会话 cookie 强制带 `Secure`；即使 `WEB_ORIGIN` 误配成 localhost，也**不会**把登录/注册链接直接回传给前端（`devLink` 只在非生产且 `WEB_ORIGIN` 指向本机时出现，供本地联调跳过真发信）
+- 生产环境的 `WEB_ORIGIN` 必须是 https 域名，`WEB_ORIGINS` 第一项也换成它
+- 迁移：`scripts/migrate-auth-verify.ts` 幂等给 `login_tokens` 加 `purpose` / `password_hash` / `display_name` 三列；`scripts/migrate-pw-version.ts` 给 `users` 加 `pw_version`
+
+**改密与找回密码**：
+
+- 已登录改密：`POST /api/auth/change-password`（`{ currentPassword, newPassword }`，需登录；无密码的老账号当前密码可留空），前端点顶栏用户名打开「账号与数据」面板，在下方「修改密码」区操作
+- 忘记密码：`POST /api/auth/forgot-password`（`{ email }`）→ 往邮箱发一次性重置链接 `/?reset=<token>`（15 分钟有效，第 3 节同款限流 + 每邮箱 10 分钟 3 次）；邮箱未注册也返回 `{ sent: true }`，不暴露账号是否存在
+- 重置密码：`POST /api/auth/reset-password`（`{ token, password }`），令牌一次性、原子消费，成功后直接登录
+- 令牌各归各的入口：`login` / `register` / `reset_password` 三种 `purpose` 互不通用
+- **密码版本号 `users.pw_version`**：改密或重置密码后 +1，会话载荷带 `pv`；`attachUser` 比对不一致即视为未登录 → 其他设备旧会话立刻 401。改密/重置成功后返回的新会话写回当前设备的 cookie
 
 发信走 `apps/server/src/services/auth-service.ts` 里的 `Mailer` 接口：
 
@@ -168,7 +183,7 @@ pnpm --filter @familytree/web dev
 
 匹配**不再自动运行**。录入、修改、删除人物都只做两件即时维护：重算始祖、把变动推给关联树；比对要用户自己发起。
 
-界面上是顶部一个蓝色按钮「寻找族人」，点开是个下拉，列出名下每棵树及其状态（可找 / 今日已找），选一棵就比对一次。
+界面入口在「族人线索」面板右上角的蓝色「刷新」按钮：点一下就拿**当前选中的族谱**去全库比对一次（每棵树每天一次）。面板同时给出该树的状态提示——可找时说明会比对哪棵树，今日已找时按钮置灰并给出下次可用时间。要比对另一棵树，先在左侧切换到那棵再刷新。顶栏不再有独立的「寻找族人」按钮。
 
 **测试阶段配额默认关闭**：`match_runs` 仍按天记一条，但同一棵树可以连着找，时间戳刷新。要恢复"每棵树每天一次"，启动后端时设 `MATCH_DAILY_LIMIT=on`（`1`/`true`/`yes` 也认）；不设、或设成别的值都是关闭。
 
@@ -185,7 +200,7 @@ $env:MATCH_DAILY_LIMIT = 'on'   # 只在需要收紧时才设
 | `scripts\test-ignore-cycle.ts` | 自动跑一遍完整回路：找 → 重复找 → 一方忽略 → 另一方再找 → 双方都忽略 → 确认不复活 |
 
 - 配额记在 `match_runs`，`(tree_id, day_key)` 唯一键兜住并发双击；`day_key` 按 UTC+8 的 YYYYMMDD 算，跟用户的"今天"对齐
-- 超限返回 429 `ALREADY_RAN_TODAY`，下拉里该树显示「今日已找」并置灰，底部给出下次可用时间（次日 00:00）
+- 超限返回 429 `ALREADY_RAN_TODAY`，「刷新」按钮置灰，面板提示「今日已找」并给出下次可用时间（次日 00:00）
 - 算力是按树花的：只拿**这棵树的始祖**去和库内其他人比（走 `block_keys` 倒排圈人），不再每次扫全表。反方向"对方始祖 ↔ 我的枝"属于对方那棵树的配额
 - 执行完跳到候选面板，按"与这棵树相关"的口径提示新增了几条
 - 一对树最多留一条待办：如果这两棵树之间已经有 open 候选，再扫到不同锚点也不会新增第二条
@@ -198,7 +213,7 @@ $env:MATCH_DAILY_LIMIT = 'on'   # 只在需要收紧时才设
 - 跨 owner：先写 `candidate_consents`，对方在自己的账号里也确认后才融合
 - 同一 owner 的两棵树**不参与匹配**：一个人维护的几棵树在算候选时就被排除（`computeCandidates` 里比对 `trees.owner_id`），列表也不返回（`listCandidates` 的 SQL 带 `ta.owner_id <> tb.owner_id`），`confirmCandidate` 对历史残留会直接返回 409 `SAME_OWNER`
 - 忽略是**个人视图**：一方点忽略只写自己的 `candidate_consents` 记录，候选保持 `open`，仍在对方列表里；双方都忽略才置 `dismissed`（彻底作废，后续扫描不会复活）
-- 忽略只影响"当下这一眼"：自己忽略过的候选不再出现在自己列表里；**但只要自己再按一次「寻找族人」，就会被视为改主意**——发起时会先撤掉本方对这批候选的 reject，把候选放回自己视野（对方那侧的忽略保留）
+- 忽略只影响"当下这一眼"：自己忽略过的候选不再出现在自己列表里；**但只要自己再按一次「刷新」，就会被视为改主意**——发起时会先撤掉本方对这批候选的 reject，把候选放回自己视野（对方那侧的忽略保留）
 - 对方若在这期间点了确认，也会自动清掉我方的 reject，让这条重新回到我的视野等我表态
 - 已在同一融合组的两棵树不再生成候选
 
@@ -231,19 +246,31 @@ $env:MATCH_DAILY_LIMIT = 'on'   # 只在需要收紧时才设
 2. 每次人物或关系变动后触发扫描（`scanTreeLinks`），沿关联逐条比对。增量判断用 `person_changes.seq` 作游标：每棵树各自记一个"已经处理到哪一号"，只扫游标之后的变更，不需要任何基线快照。
 3. 扫出来的东西落成 `tree_link_events` 待办，推给对面那棵树。
 
-**例外：同一个账号下的树不建关联。** 一个人维护的几棵树（比如"成都本谱"和"绵阳支谱"）内容融合过就各自独立维护，改动不互相提示——`ensureTreeLink` 会在建链前比对两棵树的 `owner_id`，相同则不建；`listLinksOfTree` / `scanTreeLinks` 也都在 SQL 里加了 `ta.owner_id <> tb.owner_id`，历史遗留的同账号关联（状态已置 `revoked`）不会再流事件。只有跨账号融合才会产生"关联变动"。
+**例外：同一个账号下的树不建关联。** 一个人维护的几棵树（比如"成都本谱"和"绵阳支谱"）内容融合过就各自独立维护，改动不互相提示——`ensureTreeLink` 会在建链前比对两棵树的 `owner_id`，相同则不建；`listLinksOfTree` / `scanTreeLinks` 也都在 SQL 里加了 `ta.owner_id <> tb.owner_id`，历史遗留的同账号关联（状态已置 `revoked`）不会再流事件。只有跨账号融合才会产生「待办事宜」里的同步变动。
+
+**前端按发起人分两个入口。** 「族人线索」是我主动寻找的结果（可融合 + 已确认等待对方），在面板里点「刷新」发起比对、搜完即呈现，之后可随时重访（只读已有候选，不消耗每日寻找次数）；「待办事宜」是别人找我拍板的事，合并展示融合请求（awaiting 候选）与关联同步待办（`tree_link_events`），角标为两者之和。"等待对方"球在对方脚下，归族人线索而非待办。同步待办的数据由 App 统一加载，与角标同源，面板只负责展示与接受/忽略/解除。
 
 **五种待办**
 
 | 类型 | 何时产生 | 默认处理 |
 |---|---|---|
-| `new_person` | 一侧新建了对方没有的人 | 提示，接受后复制过来 |
-| `field_change` | 一侧改了字段 | 提示，接受后写过去 |
-| `new_relation` | 一侧接了父/母或配偶 | 提示，接受后接上 |
-| `deletion` | 一侧删了人 | 只提示，不自动删对方 |
-| `remove_relation` | 一侧解除了关系 | 只提示（同步落地待实现） |
+| `new_person` | 一侧新建了对方没有的人 | 提示，接受后复制过来（含简介/在世状态/头像/配偶；来源已删则跳过） |
+| `field_change` | 一侧改了字段 | 提示，接受后逐字段校验再写过去；头像/配偶有专门落地逻辑 |
+| `new_relation` | 一侧接了父/母 | 提示，接受后接上；本树已有不同父/母或会成环时报冲突，不静默覆盖 |
+| `deletion` | 一侧删了人 | 只提示；接受后走与手动删人相同的全量清理（人物+索引+关系+配偶） |
+| `remove_relation` | 一侧解除了关系 | 提示，接受后本树对应那条边同步软删并留痕 |
 
 **冲突不静默覆盖。** 生成 `field_change` 时会回查对面树在同一窗口内是否也改过这个字段，改过就打上 `conflict` 标记，界面显示"双方都改过"。两边各执一词时由人来定，系统不裁决。
+
+**多树一致性保障（三角融合与同步落地）**
+
+- 三角融合去重：B、C 先后融进 A 时，目标树里已有同身份分身的人物直接复用，不产生第二份；
+  配偶/头像只在目标缺失时补齐，关系边复制前去重。锚点两边各有身份档案时自动合并成一份。
+- 字段同步有校验：姓名/出生年/出生月/籍贯/性别/邮箱/简介/在世状态逐字段校验，非法值拒绝
+  接受（待办保留）；姓名/出生/籍贯/性别同步后自动重建该人物的匹配分块键。电话/住址不同步。
+- 头像同步：对方有照片就复制一份独立文件过来，对方删照片本树分身也删，互不影响原图。
+- 配偶同步：以对方当前配偶列表为准全量替换本树分身的配偶（接受即确认覆盖），留痕可追溯。
+- 分身对位只认未删除记录、按建档先后取最早一条，保证确定性。
 
 **可以随时解绑。** 解除后不再产生新待办，`identities` 里已经建立的对位关系保留——下次还想对齐，重新融合会自动复用这些对位。
 
@@ -330,8 +357,22 @@ person_changes(tree_id, person_id, actor_id, op, field_name, old_value, new_valu
 
 - 登录邮箱（`users.email`）与人物联系邮箱（`persons.email`）分离，后者仅 tree owner 可见
 - 出生只到年月、居住只到城市，从源头降低敏感度
-- 联系电话、详细地址只在本人树上出现：融合复制不带，关联变动也不推给对面（`tree-link-service` 的 `PRIVATE_FIELDS`）
+- 联系电话、详细地址只在本人树上出现：融合复制不带，同步变动也不推给对面（`tree-link-service` 的 `PRIVATE_FIELDS`）
 - 个人简介、生死状态随融合复制（属于族谱内容，不是联系方式）
+- **只读分享**（`tree_shares`）：owner 生成随机链接后，拿到链接的人无需登录即可只读看图谱；匿名接口只返回公开投影（姓名、出生年月、籍贯、性别、在世、配偶姓名/生年/性别、亲属关系），`phone` / `address` / `email` / `bio` / `note` 与变更记录一律不出。一棵树同时只有一条有效链接，重新生成或撤销后旧链接立刻 404；按 IP 有基础限流
+
+## 只读分享
+
+| 接口 | 权限 | 说明 |
+|---|---|---|
+| `GET /api/trees/:treeId/share` | owner | 当前有效的分享链接（无则 `{ share: null }`） |
+| `POST /api/trees/:treeId/share` | owner | 生成/轮换链接；`expiresInDays` 可选（1–3650，不传=长期有效），旧链接立即失效 |
+| `DELETE /api/trees/:treeId/share` | owner | 撤销该树全部有效分享 |
+| `GET /api/share/:token` | 匿名 | 公开投影：`tree{title}` + `persons` + `relations`；失效/撤销/过期返回 404 `SHARE_NOT_FOUND` |
+
+前端：登录后顶栏「分享」按钮 → 右侧面板生成/复制/重新生成/撤销；链接形如 `https://<前端域名>/?share=<token>`，打开后进入 `ShareView` 只读页（无编辑入口，详情只显示性别/出生/籍贯与在世状态）。
+
+表迁移：`scripts/migrate-tree-share.ts`（幂等，创建 `tree_shares`）。
 
 ## 维护与体检脚本
 
@@ -345,8 +386,62 @@ MVP 定版前把一次性调试脚本清掉了，只留可复用的这几类（�
 | `scripts\verify-fork-spouses.ts` | 回归：临时建两棵树跑一次融合，确认配偶属性跟着人走，跑完自清 |
 | `scripts\reset-test-candidates.ts` | 清空候选、双方表态、候选内私信、当日配额，不动人物与关系 |
 | `scripts\test-ignore-cycle.ts` | 匹配-忽略-复活整套回路 |
+| `scripts\migrate-auth-verify.ts` | 迁移（幂等）：`login_tokens` 加 `purpose` / `password_hash` / `display_name`，支撑注册验证 |
+| `scripts\migrate-tree-share.ts` | 迁移（幂等）：创建 `tree_shares` 只读分享表 |
+| `scripts\migrate-pw-version.ts` | 迁移（幂等）：`users` 加 `pw_version`，改密后旧会话失效 |
+| `scripts\migrate-person-photo.ts` | 迁移（幂等）：`persons` 加 `photo_key` 头像存储键 |
+| `scripts\migrate-consents.ts` | 迁移（幂等）：`login_tokens` 加 `terms_version` / `privacy_version` / `accepted_ip`，创建 `user_consents` 表 |
+| `scripts\backup.ts` | 全库逻辑备份 + `PHOTO_DIR` 头像归档到 `backups\`（各自带 .sha256 校验），自动清理过期档 |
+| `scripts\restore-backup.ts <文件> --target=<库名>` | 把数据库备份恢复到一个临时库并逐表核对行数（拒绝直接覆盖业务库，除非 `--allow-overwrite`） |
+| `scripts\restore-photos.ts <头像归档> [--out=<目录>]` | 校验 `.sha256` 后把头像归档恢复回 `PHOTO_DIR` |
+| `scripts\run-backup.ps1` | 计划任务 `FamilyTree-DailyBackup` 的入口，日志追加到 `backups\backup.log` |
 
 体检结论（MVP 定版时）：关系边、分块键、姻亲挂载、候选、身份对位、树级数据、融合与关联记录**全部 0 孤儿**；唯一清掉的是 95 条过期/已用的登录令牌。
+
+## 移动端适配
+
+按 `md`（768px）断点适配，桌面端布局保持原样：
+
+- **顶部**：窄屏下顶栏按钮换行排列，隐藏邮箱与谱名徽标；左侧「我的族谱」栏隐藏，改为画布上方一行族谱下拉框 + 新建谱名输入。
+- **右侧面板**：桌面端是固定侧栏；窄屏变成底部抽屉（最高 62vh），只在选中人物或打开工具面板时出现，人物详情带「收起 ✕」。
+- **画布触摸**（`TreeCanvas.tsx`）：单指拖拽平移、双指捏合缩放（以双指中点为中心）、轻点节点选中/展开收起；`touch-action: none` 防止浏览器手势抢事件。窄屏初始缩放下限放宽到 0.12，先保证整棵树装进屏幕，再双指放大看细节。
+- **只读分享页**：同样适配，窄屏点节点弹出底部详情卡，可收起。
+
+实测（Edge CDP 模拟 390×844 手机视口）：无横向溢出；轻点「胡世平」弹出详情、「收起」正常、双指捏合放大生效、单指拖拽不误触选中；1280×800 桌面视口布局未受影响。
+
+## 人物头像（第一版照片功能）
+
+- **入口**：人物详情顶部有圆形照片位（未设置时显示人像占位），可「上传照片 / 更换照片 / 移除」；新增与编辑人物表单里也预留照片位（保存后在详情页操作）。
+- **取景框**：选择 JPG / PNG / WebP（≤10MB）后弹出「调整照片取景」——正方形裁剪区、九宫格参考线；拖动照片选位置，滚轮 / 滑块 / ± 按钮缩放（1–4×）；确定后统一输出 **240×240 JPEG（质量 0.88）**，canvas 重绘天然剥离 EXIF/GPS，透明 PNG 自动铺白底。
+- **存储推荐与实现**：**物理目录按「树 → 人」分类**，不把所有头像堆在一个目录，也不直接放数据库或公开静态目录：
+  - 根目录 `PHOTO_DIR`（默认 `<仓库根>/storage/photos`，已加入 `.gitignore` 和备份排除范围）
+  - 文件 `storage/photos/<treeId>/<personId>-<毫秒时间戳>.jpg`；DB `persons.photo_key` 只存相对键
+  - 文件名带版本号，换头像 URL 跟着变，旧文件上传成功后自动删除，避免缓存与垃圾文件
+- **接口与校验**：
+  - `PUT /api/persons/:personId/photo`（`{image: 'data:image/jpeg;base64,...'}`，需该树 owner）：服务端校验 JPEG 头、EOI、字节上限 300KB、SOF 分辨率必须 240×240 才落盘
+  - `GET /api/persons/:personId/photo?v=...`：需登录且有该树读权限（未登录 401，跨用户 403），`Cache-Control: private, max-age=86400`
+  - `DELETE /api/persons/:personId/photo`：清空 `photo_key` 并删文件
+  - 每次上传/移除记一条 `person_changes`（`field='photo'`），不参与匹配与只读分享
+- **融合复制**：融合到另一棵树（以及接受关联新增人物）时，头像会**物理复制一份**到目标树的 `<targetTreeId>/<newPersonId>-<时间戳>.jpg` 并写入目标人物的 `photo_key`，不共享源文件；之后任意一边换/删头像互不影响。融合锚点若目标侧还没有头像，也会带入来源头像；目标已有头像则不覆盖。
+- **尚未做**：只读分享默认不展示头像。
+
+## 数据备份与恢复
+
+- **自动备份**：Windows 计划任务 `FamilyTree-DailyBackup` 每天 02:30 运行 `scripts\run-backup.ps1` → `scripts\backup.ts`，把 `genealogy` 全库导出为 `backups\genealogy-YYYYMMDD-HHmmss.json.gz`，同时把 `PHOTO_DIR` 下全部头像文件打成 `backups\photos-YYYYMMDD-HHmmss.json.gz`（含相对 key 与 base64，同一时间戳），各自写 `.sha256`。日志在 `backups\backup.log`。
+- **为什么不用 mysqldump**：目标库是 MySQL 5.2.0-falcon-alpha（Windows），本机没有 mysql CLI，老版本工具兼容性差。脚本用 Node 直连：`REPEATABLE READ` 一致性快照读全部表和建表语句，`SHOW CREATE TABLE` 在老库返回二进制字段已做转字符串处理。
+- **保留策略**：最近 30 天每日档全留；超过 30 天的每月留最新一份（长期档，保留 12 个月），超出的自动清理。可用 `BACKUP_DAILY_DAYS` / `BACKUP_MONTHLY_MONTHS` 调整。
+- **异机/网盘副本**：在运行计划任务的机器环境变量里设 `BACKUP_MIRROR_DIR`（例如 OneDrive/坚果云同步目录或另一台机器的共享目录），数据库备份和头像归档会一起复制过去并同步执行保留策略；镜像失败时退出码非 0。`backups\` 已在 `.gitignore` 中排除。
+- **恢复头像**：`tsx scripts\restore-photos.ts backups\photos-<时间>.json.gz --out=<目标PHOTO_DIR>`（默认恢复到当前 `PHOTO_DIR`，先校验 `.sha256`，写之前校验 key 不越界）。数据库恢复用 `restore-backup.ts`，两边按同一时间戳配对。
+- **恢复演练**（2026-12-18 已实测通过）：`tsx scripts\restore-backup.ts backups\<文件>.json.gz --target=genealogy_restore_check`，22 张表 1229 行逐表核对一致，`DB_NAME=genealogy_restore_check tsx scripts\audit-data.ts` 体检全 0 孤儿。演练完临时库已删除。
+- 日常恢复流程：先恢复到临时库核对无误，再由人工确认后切 `DB_NAME` 或加 `--allow-overwrite` 覆盖业务库。
+
+## 协议、账号数据导出与注销
+
+- **法律文档模板**：`apps/web/public/legal/terms.html`（用户协议，含免责与责任限制）和 `privacy.html`（隐私政策），登录/注册页底部和勾选框可打开；版本常量在 `apps/server/src/legal.ts`（当前 `2026-12-18`）。正式上线前替换文档里【】的运营主体、联系方式、备案号等并请律师审核。
+- **注册同意留痕**：注册（邮箱密码）和邮箱链接首次登录都必须勾选同意，服务端 `agree:true` 强制校验；待激活阶段同意信息随 `login_tokens` 暂存，建号/验证成功时写入 `user_consents`（`terms_version` / `privacy_version` / `accepted_at` / `ip`）。
+- **数据导出**：已登录用户 `GET /api/account/export` 下载 JSON（`familytree-account-export-v1`）：账号资料、同意记录、名下所有族谱/人物/关系/配偶/分享、本人发出的消息；不包含密码哈希。入口：点顶栏用户名打开「账号与数据」面板 →「下载我的数据」；面板下方依次是「修改密码」和「注销账号」。
+- **账号注销**：`POST /api/account/delete`（`{ password, confirmText: '注销账号' }`，有密码必须验密，10 分钟限 5 次）。同一事务内删除本人名下族谱及人物、关系、配偶、头像目录、变更留痕、匹配记录/候选、消息、分享、融合与关联、身份孤儿、同意记录、登录令牌和账号本身；融合到他人树里的副本不删除。旧 cookie 立即失效。
+- **注意**：文档是模板，不构成法律意见；ICP 备案、隐私政策中的存储地点/期限/联系方式等仍需上线主体补齐。
 
 ## 当前进度
 
@@ -366,8 +461,17 @@ MVP 定版前把一次性调试脚本清掉了，只留可复用的这几类（�
 - [x] 已融合组自动排除，不再撮合
 - [x] 合谱地基：跨树身份档案（identity）+ 变更留痕（person_changes）
 - [x] 长效关联：融合即建链，变动经 `person_changes.seq` 游标增量流向对面，冲突标记、可解绑
-- [x] 关联变动界面：待办列表、接受/忽略、解除关联
+- [x] 待办事宜界面：融合请求 + 同步变动待办、接受/忽略、解除关联
 - [x] 姻亲属性化：配偶为人物属性（可多位、带性别），不建人物、不进匹配、不当始祖；融合复制与关联补人一并搬运
+- [x] 安全加固：注册/认领先验证邮箱（注册链接落 `login_tokens purpose='register'`）、生产不回传登录链接、生产 cookie 强制 Secure、令牌原子消费
+- [x] 只读分享：可撤销随机链接 + 匿名公开投影（隐私字段剥离）
+- [x] 密码修改 / 忘记密码重置：邮箱一次性链接 + `pw_version` 让旧会话全端下线
+- [x] 数据自动备份：每日计划任务全库逻辑备份 + 30 天/每月长期保留 + 校验和 + 恢复演练通过
+- [x] 移动端适配：响应式布局（顶栏/族谱切换/底部抽屉）+ 画布触摸平移、双指缩放、轻点选中
+- [x] 人物头像：详情/表单照片位 + 取景框拖动/缩放裁剪 → 统一 240×240 JPEG + 按树/人分类存储；融合时物理复制独立文件
+- [x] 协议与隐私模板 + 注册/链接登录强制勾选 + `user_consents` 同意留痕
+- [x] 账号数据导出 JSON + 账号注销（验密、事务清理、头像文件删除）
+- [x] 每日备份纳入头像文件归档 `photos-*.json.gz` + `restore-photos.ts` 恢复脚本 + 镜像同步
 - [ ] 多配偶下「孩子属于哪位配偶」的建模（已明确不做，见「三个取舍」）
 - [ ] 自动同步模式（`mode = 'sync'`）
 - [ ] 关系解除的同步落地（`remove_relation` 只提示不落地）

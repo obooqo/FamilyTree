@@ -7,7 +7,7 @@ interface LoginPageProps {
   notice?: string | null;
 }
 
-type Mode = 'login' | 'register';
+type Mode = 'login' | 'register' | 'forgot';
 
 export default function LoginPage({ onLoggedIn, notice }: LoginPageProps) {
   const [mode, setMode] = useState<Mode>('login');
@@ -15,9 +15,17 @@ export default function LoginPage({ onLoggedIn, notice }: LoginPageProps) {
   const [password, setPassword] = useState('');
   const [password2, setPassword2] = useState('');
   const [displayName, setDisplayName] = useState('');
+  const [agree, setAgree] = useState(false);
+  const [linkAgree, setLinkAgree] = useState(false);
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** 注册后：提示去邮箱点验证链接；本地开发时附带可直接点的链接 */
+  const [pendingNotice, setPendingNotice] = useState<string | null>(null);
+  const [pendingDevLink, setPendingDevLink] = useState<string | null>(null);
+  /** 忘记密码：提示去邮箱点重置链接；本地开发时附带可直接打开的重置页链接 */
+  const [forgotNotice, setForgotNotice] = useState<string | null>(null);
+  const [forgotDevLink, setForgotDevLink] = useState<string | null>(null);
 
   // 备用入口：邮箱一次性链接
   const [linkEmail, setLinkEmail] = useState('');
@@ -27,6 +35,10 @@ export default function LoginPage({ onLoggedIn, notice }: LoginPageProps) {
   const switchMode = (next: Mode): void => {
     setMode(next);
     setError(null);
+    setPendingNotice(null);
+    setPendingDevLink(null);
+    setForgotNotice(null);
+    setForgotDevLink(null);
     setPassword('');
     setPassword2('');
   };
@@ -35,6 +47,24 @@ export default function LoginPage({ onLoggedIn, notice }: LoginPageProps) {
     const mail = email.trim();
     if (!mail) {
       setError('请填邮箱');
+      return;
+    }
+    if (mode === 'forgot') {
+      setBusy(true);
+      setError(null);
+      setForgotNotice(null);
+      setForgotDevLink(null);
+      try {
+        const r = await api.forgotPassword(mail);
+        setForgotNotice(
+          '如果这个邮箱已经在平台注册过，我们已发送一封重置密码邮件（链接 15 分钟内有效，只能用一次）。请查收收件箱和垃圾邮件。',
+        );
+        if (r.devLink) setForgotDevLink(r.devLink);
+      } catch (e) {
+        setError(e instanceof ApiRequestError ? e.message : '发送失败，请稍后再试');
+      } finally {
+        setBusy(false);
+      }
       return;
     }
     if (!password) {
@@ -50,16 +80,28 @@ export default function LoginPage({ onLoggedIn, notice }: LoginPageProps) {
         setError('两次输入的密码不一致');
         return;
       }
+      if (!agree) {
+        setError('请先阅读并同意《用户协议》和《隐私政策》');
+        return;
+      }
     }
 
     setBusy(true);
     setError(null);
+    setPendingNotice(null);
+    setPendingDevLink(null);
     try {
       if (mode === 'register') {
-        await api.register(mail, password, displayName.trim() || undefined);
-      } else {
-        await api.login(mail, password);
+        const r = await api.register(mail, password, displayName.trim() || undefined, agree);
+        setPendingNotice(
+          `验证邮件已发送到 ${mail}，请点邮件里的链接完成注册并登录（链接 15 分钟内有效，只能用一次）。`,
+        );
+        if (r.devLink) setPendingDevLink(r.devLink);
+        setPassword('');
+        setPassword2('');
+        return;
       }
+      await api.login(mail, password);
       onLoggedIn();
     } catch (e) {
       setError(e instanceof ApiRequestError ? e.message : '操作失败，请稍后再试');
@@ -69,11 +111,15 @@ export default function LoginPage({ onLoggedIn, notice }: LoginPageProps) {
   };
 
   const sendLink = async (): Promise<void> => {
+    if (!linkAgree) {
+      setError('请先阅读并同意《用户协议》和《隐私政策》');
+      return;
+    }
     setBusy(true);
     setError(null);
     setDevLink(null);
     try {
-      const r = await api.requestMagicLink(linkEmail.trim() || email.trim());
+      const r = await api.requestMagicLink(linkEmail.trim() || email.trim(), linkAgree);
       if (r.devLink) setDevLink(r.devLink);
     } catch (e) {
       setError(e instanceof ApiRequestError ? e.message : '发送失败');
@@ -104,7 +150,11 @@ export default function LoginPage({ onLoggedIn, notice }: LoginPageProps) {
       <div className="w-full max-w-sm rounded-xl border border-slate-200 bg-white p-7 shadow-sm">
         <h1 className="text-xl font-semibold text-slate-800">家谱</h1>
         <p className="mt-1 text-sm text-slate-500">
-          {mode === 'login' ? '登录后进入你的族谱' : '注册一个账号，开始建谱'}
+          {mode === 'login'
+            ? '登录后进入你的族谱'
+            : mode === 'register'
+              ? '注册一个账号，开始建谱'
+              : '输入注册邮箱，给你发一封重置密码的邮件'}
         </p>
 
         {notice && (
@@ -138,7 +188,7 @@ export default function LoginPage({ onLoggedIn, notice }: LoginPageProps) {
           </button>
         </div>
 
-        <label className="mt-5 block text-sm text-slate-600">
+        <label className="mt-3 block text-sm text-slate-600">
           邮箱
           <input
             type="email"
@@ -150,20 +200,42 @@ export default function LoginPage({ onLoggedIn, notice }: LoginPageProps) {
           />
         </label>
 
-        <label className="mt-3 block text-sm text-slate-600">
-          密码
-          <input
-            type="password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && mode === 'login') void submit();
-            }}
-            placeholder={mode === 'register' ? '至少 8 位' : '你的密码'}
-            autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
-            className={inputCls}
-          />
-        </label>
+        {mode !== 'forgot' && (
+          <label className="mt-3 block text-sm text-slate-600">
+            密码
+            <input
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && mode === 'login') void submit();
+              }}
+              placeholder={mode === 'register' ? '至少 8 位' : '你的密码'}
+              autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
+              className={inputCls}
+            />
+          </label>
+        )}
+
+        {mode === 'login' && (
+          <button
+            type="button"
+            onClick={() => switchMode('forgot')}
+            className="mt-2 text-xs text-blue-600 hover:underline"
+          >
+            忘记密码？
+          </button>
+        )}
+
+        {mode === 'forgot' && (
+          <button
+            type="button"
+            onClick={() => switchMode('login')}
+            className="mt-4 text-xs text-slate-400 underline"
+          >
+            想起来密码了，返回登录
+          </button>
+        )}
 
         {mode === 'register' && (
           <>
@@ -189,6 +261,25 @@ export default function LoginPage({ onLoggedIn, notice }: LoginPageProps) {
                 className={inputCls}
               />
             </label>
+            <div className="mt-3 flex items-start gap-2 text-xs text-slate-600">
+              <input
+                id="agree-legal"
+                type="checkbox"
+                checked={agree}
+                onChange={(e) => setAgree(e.target.checked)}
+                className="mt-0.5 h-4 w-4 shrink-0 accent-blue-600"
+              />
+              <label htmlFor="agree-legal" className="leading-5">
+                我已阅读并同意
+                <a href="/legal/terms.html" target="_blank" rel="noreferrer" className="text-blue-600 underline">
+                  《用户协议》
+                </a>
+                和
+                <a href="/legal/privacy.html" target="_blank" rel="noreferrer" className="text-blue-600 underline">
+                  《隐私政策》
+                </a>
+              </label>
+            </div>
           </>
         )}
 
@@ -198,13 +289,71 @@ export default function LoginPage({ onLoggedIn, notice }: LoginPageProps) {
           onClick={() => void submit()}
           className="mt-5 w-full rounded-md bg-blue-600 py-2 text-sm font-medium text-white disabled:opacity-50"
         >
-          {busy ? '处理中…' : mode === 'login' ? '登录' : '注册并进入'}
+          {busy
+            ? '处理中…'
+            : mode === 'login'
+              ? '登录'
+              : mode === 'register'
+                ? '发送验证邮件'
+                : '发送重置密码邮件'}
         </button>
 
         {error && <p className="mt-3 text-sm text-red-600">{error}</p>}
 
+        {forgotNotice && (
+          <div className="mt-3 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-700">
+            <p>{forgotNotice}</p>
+            {forgotDevLink && (
+              <button
+                type="button"
+                onClick={() => {
+                  window.location.href = forgotDevLink;
+                }}
+                className="mt-2 w-full rounded bg-emerald-600 px-2 py-1.5 text-xs text-white"
+              >
+                本地开发：直接打开重置密码页
+              </button>
+            )}
+          </div>
+        )}
+
+        {pendingNotice && (
+          <div className="mt-3 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-700">
+            <p>{pendingNotice}</p>
+            {pendingDevLink && (
+              <button
+                type="button"
+                onClick={() => void verify(pendingDevLink)}
+                className="mt-2 w-full rounded bg-emerald-600 px-2 py-1.5 text-xs text-white"
+              >
+                本地开发：直接完成注册
+              </button>
+            )}
+          </div>
+        )}
+
         <details className="mt-5 border-t border-slate-100 pt-4 text-xs text-slate-500">
           <summary className="cursor-pointer">忘了密码 / 不想设密码？用邮箱链接登录</summary>
+
+          <div className="mt-3 flex items-start gap-2 text-xs text-slate-600">
+            <input
+              id="agree-magic"
+              type="checkbox"
+              checked={linkAgree}
+              onChange={(e) => setLinkAgree(e.target.checked)}
+              className="mt-0.5 h-4 w-4 shrink-0 accent-blue-600"
+            />
+            <label htmlFor="agree-magic" className="leading-5">
+              邮箱首次登录会自动注册账号，我已阅读并同意
+              <a href="/legal/terms.html" target="_blank" rel="noreferrer" className="text-blue-600 underline">
+                《用户协议》
+              </a>
+              和
+              <a href="/legal/privacy.html" target="_blank" rel="noreferrer" className="text-blue-600 underline">
+                《隐私政策》
+              </a>
+            </label>
+          </div>
 
           <div className="mt-3 flex gap-2">
             <input
@@ -254,6 +403,16 @@ export default function LoginPage({ onLoggedIn, notice }: LoginPageProps) {
             </button>
           </div>
         </details>
+
+        <p className="mt-4 text-center text-[11px] text-slate-400">
+          <a href="/legal/terms.html" target="_blank" rel="noreferrer" className="underline">
+            用户协议
+          </a>
+          {' · '}
+          <a href="/legal/privacy.html" target="_blank" rel="noreferrer" className="underline">
+            隐私政策
+          </a>
+        </p>
       </div>
     </div>
   );

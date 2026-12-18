@@ -1,4 +1,6 @@
 import mysql from 'mysql2/promise';
+// 导入 config 会顺带加载 apps/server/.env（DB_HOST/DB_PORT/DB_USER/DB_PASSWORD）
+import { config } from '../src/config.js';
 
 /**
  * 新建独立数据库 genealogy。
@@ -8,16 +10,18 @@ import mysql from 'mysql2/promise';
  * - 无 JSON 类型，JSON 一律存 TEXT
  * - 无 CTE、无生成列，世系遍历在应用层做
  * - InnoDB 可用，事务正常
+ *
+ * 连接参数全部来自环境变量（.env），源码不内置任何密码。
  */
 const ADMIN = {
-  host: '192.168.199.202',
-  port: 6603,
-  user: 'root',
-  password: 'REDACTED',
+  host: config.db.host,
+  port: config.db.port,
+  user: config.db.user,
+  password: config.db.password,
   connectTimeout: 8000,
 } as const;
 
-const DB_NAME = 'genealogy';
+const DB_NAME = config.db.database;
 
 async function main(): Promise<void> {
   const conn = await mysql.createConnection(ADMIN);

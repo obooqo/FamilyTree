@@ -110,6 +110,11 @@ export default function TreeCanvas({
     ty: number;
     moved: boolean;
   } | null>(null);
+  const touchRef = useRef<{
+    mode: 'idle' | 'pan' | 'pinch';
+    drag: { x: number; y: number; tx: number; ty: number; moved: boolean } | null;
+    pinch: { dist: number; midX: number; midY: number; scale: number; tx: number; ty: number } | null;
+  }>({ mode: 'idle', drag: null, pinch: null });
   const forceUpdate = useForceUpdate();
   const initializedRef = useRef(false);
 
@@ -300,8 +305,10 @@ export default function TreeCanvas({
     // 宽和高都要装得下：宽窄的画布（左右面板同时打开）里，宽树会被挤出屏幕外
     const byWidth = (canvas.clientWidth - padX) / layout.width;
     const byHeight = (canvas.clientHeight - topBar - padY) / layout.height;
-    // 下限放到 0.3：五世同堂这类宽树也能一眼看全，看不清再滚轮放大
-    const scale = clamp(Math.min(byWidth, byHeight), 0.3, 1);
+    // 下限：桌面放宽到 0.3（五世同堂一眼看全）；窄屏（手机）进一步放宽到 0.12，
+    // 先保证整棵树装进屏幕，字小了用户再双指放大
+    const minScale = canvas.clientWidth < 640 ? 0.12 : 0.3;
+    const scale = clamp(Math.min(byWidth, byHeight), minScale, 1);
     viewRef.current = {
       scale,
       tx: Math.max(20, (canvas.clientWidth - layout.width * scale) / 2),
@@ -425,6 +432,110 @@ export default function TreeCanvas({
       draw();
     };
 
+    // ---- 触摸屏：单指拖拽平移、双指捏合缩放、轻点选中/展开收起 ----
+    const onTouchStart = (e: TouchEvent): void => {
+      e.preventDefault();
+      if (e.touches.length === 1) {
+        const t = e.touches[0]!;
+        const view = viewRef.current;
+        touchRef.current.mode = 'pan';
+        touchRef.current.drag = { x: t.clientX, y: t.clientY, tx: view.tx, ty: view.ty, moved: false };
+        touchRef.current.pinch = null;
+      } else if (e.touches.length >= 2) {
+        const a = e.touches[0]!;
+        const b = e.touches[1]!;
+        const view = viewRef.current;
+        const dist = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) || 1;
+        touchRef.current.mode = 'pinch';
+        touchRef.current.drag = null;
+        touchRef.current.pinch = {
+          dist,
+          midX: (a.clientX + b.clientX) / 2,
+          midY: (a.clientY + b.clientY) / 2,
+          scale: view.scale,
+          tx: view.tx,
+          ty: view.ty,
+        };
+      }
+    };
+
+    const onTouchMove = (e: TouchEvent): void => {
+      e.preventDefault();
+      const view = viewRef.current;
+      if (e.touches.length >= 2) {
+        const a = e.touches[0]!;
+        const b = e.touches[1]!;
+        const dist = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) || 1;
+        const midX = (a.clientX + b.clientX) / 2;
+        const midY = (a.clientY + b.clientY) / 2;
+        if (!touchRef.current.pinch) {
+          touchRef.current.mode = 'pinch';
+          touchRef.current.drag = null;
+          touchRef.current.pinch = { dist, midX, midY, scale: view.scale, tx: view.tx, ty: view.ty };
+          return;
+        }
+        const rect = canvas.getBoundingClientRect();
+        const start = touchRef.current.pinch;
+        const newScale = clamp((start.scale * dist) / start.dist, 0.15, 3);
+        const ratio = newScale / start.scale;
+        // 以双指起点中点为中心缩放，并跟随中点平移
+        const cx0 = start.midX - rect.left;
+        const cy0 = start.midY - rect.top;
+        const cx1 = midX - rect.left;
+        const cy1 = midY - rect.top;
+        view.scale = newScale;
+        view.tx = cx1 - (cx0 - start.tx) * ratio;
+        view.ty = cy1 - (cy0 - start.ty) * ratio;
+        draw();
+        return;
+      }
+      const drag = touchRef.current.drag;
+      if (drag && e.touches.length === 1) {
+        const t = e.touches[0]!;
+        const dx = t.clientX - drag.x;
+        const dy = t.clientY - drag.y;
+        if (Math.abs(dx) + Math.abs(dy) > 6) drag.moved = true;
+        view.tx = drag.tx + dx;
+        view.ty = drag.ty + dy;
+        draw();
+      }
+    };
+
+    const onTouchEnd = (e: TouchEvent): void => {
+      if (e.touches.length >= 1) {
+        // 双指松开一根：剩下的手指继续平移，但不触发点击
+        const t = e.touches[0]!;
+        const view = viewRef.current;
+        touchRef.current.mode = 'pan';
+        touchRef.current.pinch = null;
+        touchRef.current.drag = { x: t.clientX, y: t.clientY, tx: view.tx, ty: view.ty, moved: true };
+        return;
+      }
+      const drag = touchRef.current.drag;
+      const wasPinch = touchRef.current.mode === 'pinch';
+      touchRef.current.mode = 'idle';
+      touchRef.current.drag = null;
+      touchRef.current.pinch = null;
+      if (wasPinch || !drag || drag.moved) return;
+      const t = e.changedTouches[0];
+      if (!t) return;
+      const { x, y } = toWorld(t.clientX, t.clientY);
+      const hit = hitTest(x, y);
+      if (!hit) {
+        onSelect(null);
+        return;
+      }
+      onSelect(hit.node);
+      if (!hit.isSpouse && hit.node.children.length > 0) {
+        hit.node.collapsed = !hit.node.collapsed;
+        forceUpdate();
+      }
+    };
+
+    canvas.addEventListener('touchstart', onTouchStart, { passive: false });
+    canvas.addEventListener('touchmove', onTouchMove, { passive: false });
+    canvas.addEventListener('touchend', onTouchEnd);
+    canvas.addEventListener('touchcancel', onTouchEnd);
     canvas.addEventListener('wheel', onWheel, { passive: false });
     canvas.addEventListener('mousedown', onMouseDown);
     canvas.addEventListener('dblclick', onDblClick);
@@ -432,6 +543,10 @@ export default function TreeCanvas({
     window.addEventListener('mouseup', onMouseUp);
     canvas.addEventListener('mouseleave', onMouseLeave);
     return () => {
+      canvas.removeEventListener('touchstart', onTouchStart);
+      canvas.removeEventListener('touchmove', onTouchMove);
+      canvas.removeEventListener('touchend', onTouchEnd);
+      canvas.removeEventListener('touchcancel', onTouchEnd);
       canvas.removeEventListener('wheel', onWheel);
       canvas.removeEventListener('mousedown', onMouseDown);
       canvas.removeEventListener('dblclick', onDblClick);
@@ -442,5 +557,5 @@ export default function TreeCanvas({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [layout, selectedId]);
 
-  return <canvas ref={canvasRef} className="h-full w-full" />;
+  return <canvas ref={canvasRef} className="h-full w-full touch-none select-none" />;
 }

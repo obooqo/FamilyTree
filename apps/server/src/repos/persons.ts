@@ -34,6 +34,8 @@ export interface PersonRow {
   /** 1 = 在世，0 = 离世 */
   is_alive: number;
   note: string | null;
+  /** 头像存储键（相对 PHOTO_DIR），无照片为 null */
+  photo_key: string | null;
   source: string;
   is_deleted: number;
   created_at: string;
@@ -351,6 +353,15 @@ export async function updatePerson(
   });
 
   return person;
+}
+
+/** 更新头像存储键（只改 photo_key，不动其它字段/分块键） */
+export async function updatePersonPhotoKey(personId: string, photoKey: string | null): Promise<void> {
+  await execute('UPDATE persons SET photo_key = ?, updated_at = ? WHERE id = ?', [
+    photoKey,
+    utcNow(),
+    personId,
+  ]);
 }
 
 /** 软删除人物及其相关关系 */

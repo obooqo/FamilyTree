@@ -8,13 +8,20 @@ import type {
   MatchStatusDto,
   PersonDto,
   PersonInput,
+  PublicShareDto,
   RelationDto,
+  TreeLinkDto,
 } from './api.js';
 import CandidatePanel from './components/CandidatePanel.js';
+import AccountPanel from './components/AccountPanel.js';
 import LinkEventsPanel from './components/LinkEventsPanel.js';
 import LoginPage from './components/LoginPage.js';
 import PersonForm from './components/PersonForm.js';
+import PersonPhotoSlot from './components/PersonPhotoSlot.js';
 import RelationForm from './components/RelationForm.js';
+import ResetPasswordPage from './components/ResetPasswordPage.js';
+import ShareView from './components/ShareView.js';
+import TreeSharePanel from './components/TreeSharePanel.js';
 import TreeCanvas from './tree/TreeCanvas.js';
 import { buildTree } from './tree/build-tree.js';
 import type { TreeNode } from './tree/types.js';
@@ -25,8 +32,12 @@ type PanelMode =
   | 'editPerson'
   | 'addRelation'
   | 'deletePerson'
-  | 'candidates'
-  | 'links';
+  | 'clues'
+  | 'todos'
+  /** 右侧面板完全收起，画布占满宽度；点画布节点或顶栏按钮重新打开 */
+  | 'closed'
+  | 'share'
+  | 'account';
 
 interface TreeSummary {
   id: string;
@@ -54,6 +65,7 @@ export default function App() {
   const [candidates, setCandidates] = useState<CandidateDto[]>([]);
   const [consolidations, setConsolidations] = useState<ConsolidationDto[]>([]);
   const [linkEvents, setLinkEvents] = useState<LinkEventDto[]>([]);
+  const [treeLinks, setTreeLinks] = useState<TreeLinkDto[]>([]);
   const [newTreeTitle, setNewTreeTitle] = useState('');
   const [creating, setCreating] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -64,7 +76,6 @@ export default function App() {
   const [matchStatus, setMatchStatus] = useState<MatchStatusDto | null>(null);
   const [searching, setSearching] = useState(false);
   const [searchNote, setSearchNote] = useState<string | null>(null);
-  const [matchMenuOpen, setMatchMenuOpen] = useState(false);
 
   /** 加载登录态 */
   const boot = useCallback(async () => {
@@ -99,9 +110,34 @@ export default function App() {
     }
   }, []);
 
+  const [shareToken] = useState<string | null>(
+    () => new URLSearchParams(window.location.search).get('share'),
+  );
+  const [shareData, setShareData] = useState<PublicShareDto | null>(null);
+  const [shareError, setShareError] = useState<string | null>(null);
+  /** 重置密码链接（/?reset=<token>）：不读登录态，直接显示设新密码页 */
+  const [resetToken] = useState<string | null>(
+    () => new URLSearchParams(window.location.search).get('reset'),
+  );
+
   useEffect(() => {
-    void boot();
-  }, [boot]);
+    if (resetToken) {
+      setBooting(false);
+      return;
+    }
+    if (!shareToken) {
+      void boot();
+      return;
+    }
+    // 只读分享：匿名凭 token 拉公开投影，不读登录态、不请求任何需要登录的接口
+    api
+      .getShare(shareToken)
+      .then((d) => setShareData(d))
+      .catch((e) => {
+        setShareError(e instanceof ApiRequestError ? e.message : '分享链接加载失败，请稍后再试');
+      })
+      .finally(() => setBooting(false));
+  }, [boot, shareToken, resetToken]);
 
   /** 加载选中树的数据；keepSelection=true 时保留当前选中的人物 */
   const loadTree = useCallback(async (id: string, keepSelection = false) => {
@@ -117,7 +153,12 @@ export default function App() {
       setPersons(ps);
       setRelations(rs);
       setConsolidations(cs);
-      setLinkEvents(await api.listLinkEvents(id).catch(() => [] as LinkEventDto[]));
+      const [ls, es] = await Promise.all([
+        api.listTreeLinks(id).catch(() => [] as TreeLinkDto[]),
+        api.listLinkEvents(id).catch(() => [] as LinkEventDto[]),
+      ]);
+      setTreeLinks(ls);
+      setLinkEvents(es);
       if (!keepSelection) {
         setSelected(null);
         setPanel('detail');
@@ -136,6 +177,7 @@ export default function App() {
           setRelations([]);
           setConsolidations([]);
           setLinkEvents([]);
+          setTreeLinks([]);
           setTreeId(ts[0]?.id ?? null);
         }
       } catch {
@@ -177,14 +219,13 @@ export default function App() {
 
   /** 寻找族人：按树全库比对，每棵树每天一次 */
   const searchKin = async (targetTreeId: string): Promise<void> => {
-    setMatchMenuOpen(false);
     setSearching(true);
     setSearchNote(null);
     setErr(null);
     try {
       const r = await api.searchKin(targetTreeId);
       await Promise.all([refreshCandidates(), loadMatchStatus()]);
-      setPanel('candidates');
+      setPanel('clues');
       setSearchNote(
         r.newPairs > 0
           ? `新找到 ${r.newPairs} 条线索，共 ${r.candidateCount} 条候选`
@@ -196,9 +237,9 @@ export default function App() {
       if (e instanceof ApiRequestError) {
         setSearchNote(e.message);
         await loadMatchStatus();
-        setPanel('candidates');
+        setPanel('clues');
       } else {
-        setErr('寻找族人失败');
+        setErr('刷新失败');
       }
     } finally {
       setSearching(false);
@@ -238,6 +279,8 @@ export default function App() {
         return;
       }
       setSelected(node.ownerId ? (nodeByPersonId.get(node.ownerId) ?? node) : node);
+      // 面板被收起时，点画布上的节点重新拉出详情
+      setPanel((p) => (p === 'closed' ? 'detail' : p));
     },
     [nodeByPersonId],
   );
@@ -347,7 +390,10 @@ export default function App() {
   };
 
   const awaitingCount = candidates.filter((c) => c.awaitingMe).length;
-  const canSearchAny = !!matchStatus?.trees.some((t) => t.canRun);
+  /** 族人线索角标：我搜出来、还没拍板的（可融合 + 等待对方） */
+  const clueCount = candidates.filter((c) => !c.awaitingMe).length;
+  /** 待办事宜角标：别人找我拍板的（融合请求 + 关联同步待办），与面板同源 */
+  const todoCount = awaitingCount + linkEvents.length;
   const currentTreeStatus = matchStatus?.trees.find((t) => t.treeId === treeId) ?? null;
 
   if (booting) {
@@ -358,144 +404,131 @@ export default function App() {
     );
   }
 
+  if (resetToken) {
+    return <ResetPasswordPage token={resetToken} />;
+  }
+
+  if (shareToken) {
+    if (shareError) {
+      return (
+        <div className="flex h-full flex-col items-center justify-center gap-2 bg-slate-50 px-6 text-center">
+          <p className="text-base font-medium text-slate-700">分享链接不存在或已失效</p>
+          <p className="text-xs text-slate-400">链接可能已被撤销或过期，请向分享人重新索取。</p>
+        </div>
+      );
+    }
+    if (!shareData) return null;
+    return <ShareView data={shareData} />;
+  }
+
   if (!email) {
     return <LoginPage notice={loginNotice} onLoggedIn={() => void boot()} />;
   }
 
   return (
     <div className="flex h-full flex-col bg-slate-50 text-slate-800">
-      <header className="flex items-center justify-between border-b border-slate-200 bg-white px-5 py-2.5">
-        <div className="flex items-center gap-3">
-          <h1 className="text-base font-semibold">FamilyTree 族谱</h1>
+      <header className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-slate-200 bg-white px-3 py-2 md:px-5 md:py-2.5">
+        <div className="flex min-w-0 items-center gap-2 md:gap-3">
+          <h1 className="shrink-0 text-sm font-semibold md:text-base">FamilyTree 族谱</h1>
           {treeId && (
-            <span className="rounded bg-slate-100 px-2 py-0.5 text-xs text-slate-600">
+            <span className="hidden max-w-[10rem] truncate rounded bg-slate-100 px-2 py-0.5 text-xs text-slate-600 sm:inline md:max-w-none">
               {trees.find((t) => t.id === treeId)?.title ?? ''}
             </span>
           )}
         </div>
-        <div className="flex items-center gap-3 text-xs text-slate-500">
-          <div className="relative">
-            <button
-              type="button"
-              disabled={searching || !canSearchAny}
-              onClick={() => setMatchMenuOpen((v) => !v)}
-              title={
-                trees.length === 0
-                  ? '先建一棵族谱'
-                  : canSearchAny
-                    ? '选一棵族谱，和库里的其他族谱比一次（每棵树每天一次）'
-                    : '今天所有族谱都找过了，明天再来'
-              }
-              className={`flex items-center gap-1.5 rounded px-3 py-1 text-xs font-medium ${
-                searching || !canSearchAny
-                  ? 'cursor-not-allowed bg-slate-100 text-slate-400'
-                  : 'bg-blue-600 text-white hover:bg-blue-700'
-              }`}
-            >
-              {searching ? (
-                <>
-                  <span className="inline-block h-2.5 w-2.5 animate-spin rounded-full border border-white border-t-transparent" />
-                  正在比对…
-                </>
-              ) : (
-                <>
-                  寻找族人
-                  <span className="text-[9px] opacity-80">▾</span>
-                </>
-              )}
-            </button>
-
-            {matchMenuOpen && (
-              <>
-                {/* 点空白处收起 */}
-                <div
-                  className="fixed inset-0 z-10"
-                  onClick={() => setMatchMenuOpen(false)}
-                />
-                <div className="absolute right-0 z-20 mt-1 w-72 rounded-md border border-slate-200 bg-white py-1 shadow-lg">
-                  <p className="px-2.5 py-1.5 text-[10px] text-slate-400">
-                    选一棵族谱去和别人的比，每棵树每天一次
-                  </p>
-                  {matchStatus?.trees.length === 0 && (
-                    <p className="px-2.5 py-2 text-[11px] text-slate-400">还没有族谱</p>
-                  )}
-                  {matchStatus?.trees.map((t) => (
-                    <button
-                      key={t.treeId}
-                      type="button"
-                      disabled={!t.canRun}
-                      onClick={() => void searchKin(t.treeId)}
-                      className={`flex w-full items-center justify-between px-2.5 py-1.5 text-left text-xs ${
-                        t.canRun
-                          ? 'text-slate-700 hover:bg-blue-50'
-                          : 'cursor-not-allowed text-slate-300'
-                      }`}
-                    >
-                      <span className="min-w-0 flex-1 truncate">
-                        {t.title}
-                        {t.treeId === treeId && (
-                          <span className="ml-1 text-[10px] text-blue-500">当前</span>
-                        )}
-                      </span>
-                      <span className="ml-2 shrink-0 text-[10px]">
-                        {t.personCount === 0
-                          ? '还没有人'
-                          : t.canRun
-                            ? t.rootName
-                              ? `始祖 ${t.rootName}`
-                              : '可找'
-                            : '今日已找'}
-                      </span>
-                    </button>
-                  ))}
-                  {matchStatus && (
-                    <p className="border-t border-slate-100 px-2.5 pt-1.5 pb-1 text-[10px] text-slate-400">
-                      下一次机会：{new Date(matchStatus.nextAt).toLocaleString('zh-CN', { hour12: false })}
-                    </p>
-                  )}
-                </div>
-              </>
-            )}
-          </div>
+        <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500 md:flex-nowrap md:gap-3">
           <button
             type="button"
             onClick={() => {
-              setPanel('candidates');
+              setPanel('clues');
               void refreshCandidates();
             }}
             className="relative rounded border border-slate-300 px-2 py-1 text-slate-600 hover:bg-slate-50"
+            title="我搜出的族人线索，可随时回来查看；在面板里点「刷新」重新寻找（不消耗次数即可查看）"
           >
-            匹配候选
-            {candidates.length > 0 && (
-              <span
-                className={`absolute -right-1.5 -top-1.5 rounded-full px-1.5 text-[10px] text-white ${
-                  awaitingCount > 0 ? 'bg-amber-500' : 'bg-red-500'
-                }`}
-              >
-                {awaitingCount > 0 ? `${awaitingCount} 待办` : candidates.length}
+            族人线索
+            {clueCount > 0 && (
+              <span className="absolute -right-1.5 -top-1.5 rounded-full bg-red-500 px-1.5 text-[10px] text-white">
+                {clueCount}
               </span>
             )}
           </button>
           <button
             type="button"
             onClick={() => {
-              setPanel('links');
+              setPanel('todos');
+              void refreshCandidates();
+              if (treeId) void loadTree(treeId, true);
             }}
             className="relative rounded border border-slate-300 px-2 py-1 text-slate-600 hover:bg-slate-50"
+            title="别人请求融合、关联族谱有变动时，在这里拍板"
           >
-            关联变动
-            {linkEvents.length > 0 && (
-              <span className="absolute -right-1.5 -top-1.5 rounded-full bg-sky-600 px-1.5 text-[10px] text-white">
-                {linkEvents.length}
+            待办事宜
+            {todoCount > 0 && (
+              <span className="absolute -right-1.5 -top-1.5 rounded-full bg-amber-500 px-1.5 text-[10px] text-white">
+                {todoCount}
               </span>
             )}
           </button>
-          <span>{email}</span>
+          <button
+            type="button"
+            disabled={!treeId}
+            onClick={() => setPanel('share')}
+            className="rounded border border-slate-300 px-2 py-1 text-slate-600 hover:bg-slate-50 disabled:opacity-40"
+            title="生成只读链接，不登录也能看这棵族谱"
+          >
+            分享
+          </button>
+          <button
+            type="button"
+            onClick={() => setPanel('account')}
+            className="max-w-[8rem] truncate text-xs text-slate-600 underline decoration-slate-300 underline-offset-2 hover:text-slate-900 sm:max-w-[14rem]"
+            title={`${email ?? ''} · 账号与数据`}
+          >
+            {email}
+          </button>
           <button type="button" onClick={() => void logout()} className="text-slate-500 underline">
             退出
           </button>
         </div>
       </header>
+
+      {/* 移动端：族谱选择 + 新建（桌面端在左侧栏） */}
+      <div className="flex flex-col gap-1.5 border-b border-slate-200 bg-white px-3 py-2 md:hidden">
+        <select
+          value={treeId ?? ''}
+          onChange={(e) => {
+            if (e.target.value) setTreeId(e.target.value);
+          }}
+          className="w-full rounded border border-slate-300 bg-white px-2 py-1.5 text-sm text-slate-700"
+        >
+          {trees.length === 0 && <option value="">还没有族谱</option>}
+          {trees.map((t) => (
+            <option key={t.id} value={t.id}>
+              {t.title}
+            </option>
+          ))}
+        </select>
+        <div className="flex items-center gap-2">
+          <input
+            value={newTreeTitle}
+            onChange={(e) => setNewTreeTitle(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') void createTree();
+            }}
+            placeholder="新建谱名"
+            className="min-w-0 flex-1 rounded border border-slate-300 px-2 py-1.5 text-xs"
+          />
+          <button
+            type="button"
+            disabled={creating || newTreeTitle.trim() === ''}
+            onClick={() => void createTree()}
+            className="shrink-0 rounded bg-slate-700 px-3 py-1.5 text-xs text-white disabled:opacity-40"
+          >
+            新建族谱
+          </button>
+        </div>
+      </div>
 
       {err && (
         <div className="border-b border-red-200 bg-red-50 px-5 py-1.5 text-xs text-red-700">{err}</div>
@@ -503,7 +536,7 @@ export default function App() {
 
       <div className="flex min-h-0 flex-1">
         {/* 左：树列表 */}
-        <aside className="flex w-56 shrink-0 flex-col border-r border-slate-200 bg-white">
+        <aside className="hidden w-56 shrink-0 flex-col border-r border-slate-200 bg-white md:flex">
           <div className="border-b border-slate-100 px-3 py-2 text-xs font-medium text-slate-500">
             我的族谱
           </div>
@@ -602,15 +635,24 @@ export default function App() {
             )}
           </div>
 
-          <div className="absolute bottom-3 left-3 max-w-[70%] text-[11px] text-slate-400">
-            滚轮缩放 · 拖拽平移 · 点击节点展开收起
+          <div className="absolute bottom-3 left-3 max-w-[85%] text-[11px] text-slate-400 md:max-w-[70%]">
+            <span className="hidden md:inline">滚轮缩放 · 拖拽平移 · 点击节点展开收起</span>
+            <span className="md:hidden">双指缩放 · 单指拖拽 · 点节点展开收起</span>
             {orphans.length > 0 && ` ｜ ${orphans.length} 位人物尚未建立关系`}
             {roots.length > 1 && ` ｜ ${roots.length} 支没有父辈`}
           </div>
         </main>
 
-        {/* 右：面板 */}
-        <aside className="w-72 shrink-0 overflow-y-auto border-l border-slate-200 bg-white p-3">
+        {/* 右：面板（桌面端侧栏；移动端为底部抽屉，未选人物时隐藏；closed 时整体收起） */}
+        <aside
+          className={`${
+            panel === 'closed'
+              ? 'hidden'
+              : panel !== 'detail' || detail
+                ? 'block'
+                : 'hidden md:block'
+          } fixed inset-x-0 bottom-0 z-40 max-h-[62vh] overflow-y-auto rounded-t-2xl border-t border-slate-200 bg-white p-4 pb-6 shadow-2xl md:static md:z-auto md:max-h-none md:w-72 md:shrink-0 md:rounded-none md:border-t-0 md:border-l md:p-3 md:shadow-none`}
+        >
           {panel === 'addPerson' && (
             <>
               <h2 className="mb-3 text-sm font-semibold">新增人物</h2>
@@ -656,38 +698,112 @@ export default function App() {
             </>
           )}
 
-          {panel === 'links' && treeId && (
-            <LinkEventsPanel
-              treeId={treeId}
-              onChanged={() => void refreshAll()}
-              onClose={() => setPanel('detail')}
-            />
-          )}
-
-          {panel === 'candidates' && (
+          {panel === 'todos' && (
             <>
               <div className="mb-3 flex items-center justify-between">
-                <h2 className="text-sm font-semibold">匹配候选</h2>
+                <h2 className="text-sm font-semibold">待办事宜</h2>
                 <button
                   type="button"
-                  onClick={() => setPanel('detail')}
+                  onClick={() => setPanel('closed')}
                   className="text-xs text-slate-500"
                 >
                   关闭
                 </button>
               </div>
+              {awaitingCount === 0 && linkEvents.length === 0 && treeLinks.length === 0 ? (
+                <p className="px-1 py-6 text-center text-xs text-slate-400">
+                  暂无待办。别人请求与你融合、或关联族谱有变动时，会出现在这里。
+                </p>
+              ) : (
+                <>
+                  <CandidatePanel
+                    variant="requests"
+                    candidates={candidates}
+                    onChanged={() => void refreshAll()}
+                  />
+                  {treeId ? (
+                    <LinkEventsPanel
+                      treeId={treeId}
+                      links={treeLinks}
+                      events={linkEvents}
+                      onChanged={() => void refreshAll()}
+                    />
+                  ) : (
+                    <p className="mt-4 text-[11px] text-slate-400">
+                      选择一棵族谱后，可查看它的同步变动。
+                    </p>
+                  )}
+                </>
+              )}
+            </>
+          )}
+
+          {panel === 'share' && treeId && (
+            <TreeSharePanel treeId={treeId} onClose={() => setPanel('detail')} />
+          )}
+
+          {panel === 'account' && (
+            <AccountPanel
+              onClose={() => setPanel('detail')}
+              onDeleted={() => window.location.reload()}
+            />
+          )}
+
+          {panel === 'clues' && (
+            <>
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold">族人线索</h2>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={searching || !treeId || !currentTreeStatus?.canRun}
+                    onClick={() => {
+                      if (treeId) void searchKin(treeId);
+                    }}
+                    title={
+                      !treeId
+                        ? '先选择一棵族谱'
+                        : currentTreeStatus?.canRun
+                          ? `拿《${trees.find((t) => t.id === treeId)?.title ?? ''}》去和别人的族谱比对（每棵树每天一次）`
+                          : '这棵族谱今天已经找过，明天再来'
+                    }
+                    className={`flex items-center gap-1.5 rounded px-3 py-1 text-xs font-medium ${
+                      searching || !treeId || !currentTreeStatus?.canRun
+                        ? 'cursor-not-allowed bg-slate-100 text-slate-400'
+                        : 'bg-blue-600 text-white hover:bg-blue-700'
+                    }`}
+                  >
+                    {searching ? (
+                      <>
+                        <span className="inline-block h-2.5 w-2.5 animate-spin rounded-full border border-white border-t-transparent" />
+                        正在比对…
+                      </>
+                    ) : (
+                      '刷新'
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPanel('closed')}
+                    className="text-xs text-slate-500"
+                  >
+                    关闭
+                  </button>
+                </div>
+              </div>
+              <p className="mb-3 text-[11px] text-slate-400">
+                {!treeId
+                  ? '先选择一棵族谱，再点「刷新」寻找族人。'
+                  : currentTreeStatus && !currentTreeStatus.canRun
+                    ? `《${trees.find((t) => t.id === treeId)?.title ?? ''}》今天已找过，下次可用：${new Date(matchStatus!.nextAt).toLocaleString('zh-CN', { hour12: false })}。`
+                    : `点「刷新」拿《${trees.find((t) => t.id === treeId)?.title ?? ''}》去和别人的族谱比对，每棵树每天一次。`}
+              </p>
               {searchNote && (
                 <p className="mb-3 rounded border border-blue-200 bg-blue-50 px-2.5 py-2 text-[11px] text-blue-800">
                   {searchNote}
                 </p>
               )}
-              {currentTreeStatus && !currentTreeStatus.canRun && (
-                <p className="mb-3 text-[11px] text-slate-400">
-                  这棵族谱今天已经找过一次，下次可用：
-                  {new Date(matchStatus!.nextAt).toLocaleString('zh-CN', { hour12: false })}
-                </p>
-              )}
-              <CandidatePanel candidates={candidates} onChanged={() => void refreshAll()} />
+              <CandidatePanel variant="clues" candidates={candidates} onChanged={() => void refreshAll()} />
             </>
           )}
 
@@ -737,19 +853,41 @@ export default function App() {
               )}
               {detail && (
                 <>
-                  <h2 className="flex items-center gap-2 text-base font-semibold">
-                    {detail.name}
-                    <span
-                      className={
-                        'rounded px-1.5 py-0.5 text-[11px] font-normal ' +
-                        (detail.alive
-                          ? 'bg-emerald-50 text-emerald-700'
-                          : 'bg-slate-100 text-slate-500')
-                      }
-                    >
-                      {detail.alive ? '在世' : '离世'}
-                    </span>
-                  </h2>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelected(null);
+                      setPanel('detail');
+                    }}
+                    className="mb-1 ml-auto block text-xs text-slate-500 md:hidden"
+                  >
+                    收起 ✕
+                  </button>
+                  <div className="flex items-start gap-3">
+                    <PersonPhotoSlot
+                      person={detail}
+                      editable
+                      onChanged={async () => {
+                        if (treeId) await loadTree(treeId, true);
+                      }}
+                    />
+                    <div className="min-w-0 flex-1">
+                      <h2 className="flex flex-wrap items-center gap-2 text-base font-semibold">
+                        {detail.name}
+                        <span
+                          className={
+                            'rounded px-1.5 py-0.5 text-[11px] font-normal ' +
+                            (detail.alive
+                              ? 'bg-emerald-50 text-emerald-700'
+                              : 'bg-slate-100 text-slate-500')
+                          }
+                        >
+                          {detail.alive ? '在世' : '离世'}
+                        </span>
+                      </h2>
+                      <p className="mt-0.5 text-[11px] text-slate-400">头像 240×240 · 仅本树可见</p>
+                    </div>
+                  </div>
                   <dl className="mt-3 space-y-2 text-sm">
                     <Row label="性别" value={GENDER_TEXT[detail.gender]} />
                     <Row

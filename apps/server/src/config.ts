@@ -1,4 +1,6 @@
 /** 集中读取环境配置，提供本地开发默认值 */
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 // 有 .env 就加载（Node 20.12+ 内置，不引额外依赖）；已存在的环境变量优先
 try {
@@ -22,11 +24,16 @@ const webOrigins = env('WEB_ORIGINS', env('WEB_ORIGIN', 'http://localhost:5183')
   .map((s) => s.trim())
   .filter((s) => s.length > 0);
 
+/** 生产环境：必须显式 NODE_ENV=production；不设按本地开发处理 */
+const isProduction = process.env.NODE_ENV === 'production';
+
 export const config = {
+  isProduction,
   db: {
     host: env('DB_HOST', '192.168.199.202'),
     port: Number(env('DB_PORT', '6603')),
     user: env('DB_USER', 'root'),
+    /** 不在源码里写默认密码：必须在 .env 或环境变量里给 DB_PASSWORD */
     password: env('DB_PASSWORD', ''),
     database: env('DB_NAME', 'genealogy'),
     connectionLimit: Number(env('DB_POOL', '10')),
@@ -39,10 +46,11 @@ export const config = {
   webOrigins,
   /**
    * session cookie 是否带 Secure。
-   * 不显式设置时跟随第一个来源：https 就带上，http（本地）就不带。
+   * 生产环境强制带上（即使误配了 http 来源）；本地开发按第一个来源判断，可用 COOKIE_SECURE 显式覆盖。
    */
-  cookieSecure:
-    process.env.COOKIE_SECURE === 'true'
+  cookieSecure: isProduction
+    ? true
+    : process.env.COOKIE_SECURE === 'true'
       ? true
       : process.env.COOKIE_SECURE === 'false'
         ? false
@@ -51,7 +59,12 @@ export const config = {
   sessionSecret: env('SESSION_SECRET', 'dev-only-secret-change-me'),
   /** 魔法链接有效期（分钟） */
   magicLinkTtlMinutes: Number(env('MAGIC_LINK_TTL_MINUTES', '15')),
-  /** 站点根地址，用于拼接魔法链接 */
+  /** 网站外部基础地址等见下；人物照片存储根目录（不在公开静态目录内） */
+  photoDir: env(
+    'PHOTO_DIR',
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../storage/photos'),
+  ),
+  /** 系统根地址，用于拼接魔法链接 */
   publicBaseUrl: env('PUBLIC_BASE_URL', 'http://localhost:3000'),
   /** 对外服务端 API 前缀 */
   apiPrefix: '/api',

@@ -1,9 +1,13 @@
 import { blockingKeys } from '@familytree/core';
-import { query, queryOne, withTransaction } from '../db/pool.js';
+import { query, queryOne, withTransaction, AppError, assertStorable } from '../db/pool.js';
 import { newId, utcNow } from '../lib/crypto.js';
 import { logChangeIn } from './change-log.js';
 import { refreshTreeRoot } from './root-service.js';
-import { copySpousesIn } from '../repos/spouses.js';
+import { copySpousesIn, replaceSpousesIn, describeSpousesIn } from '../repos/spouses.js';
+import type { SpouseInput } from '../repos/spouses.js';
+import { copyAvatar, deleteAvatar } from '../lib/photo-storage.js';
+import { softDeletePerson, collectDescendants } from '../repos/persons.js';
+import { createRelation } from '../repos/relations.js';
 
 /**
  * 融合之后的长效关联。
@@ -254,12 +258,14 @@ async function scanDirection(
   return created;
 }
 
-/** 找某人在目标树里的分身 */
+/** 找某人在目标树里的分身：只认未删除的记录，按建档先后取最早一条，保证确定性 */
 async function peerOf(personId: string, toTree: string): Promise<string | null> {
   const row = await query<{ person_id: string }>(
     `SELECT m.person_id FROM identity_members m
        JOIN identity_members me ON me.identity_id = m.identity_id
-      WHERE me.person_id = ? AND m.tree_id = ? LIMIT 1`,
+       JOIN persons p ON p.id = m.person_id AND p.is_deleted = 0
+      WHERE me.person_id = ? AND m.tree_id = ?
+      ORDER BY m.created_at ASC LIMIT 1`,
     [personId, toTree],
   );
   return row[0]?.person_id ?? null;
@@ -375,6 +381,7 @@ export async function acceptEvent(eventId: string, toTreeId: string): Promise<vo
     peer_person_id: string | null;
     person_name: string;
     field_name: string | null;
+    old_value: string | null;
     new_value: string | null;
     status: string;
   }>('SELECT * FROM tree_link_events WHERE id = ?', [eventId]);
@@ -388,20 +395,21 @@ export async function acceptEvent(eventId: string, toTreeId: string): Promise<vo
   if (e.kind === 'new_person') {
     await importPerson(e.person_id, e.from_tree_id, toTreeId);
   } else if (e.kind === 'field_change' && e.peer_person_id && e.field_name) {
-    await applyFieldChange(e.peer_person_id, e.field_name, e.new_value, toTreeId);
+    if (e.field_name === 'photo') {
+      await applyPhotoChange(e.person_id, e.peer_person_id, e.new_value, toTreeId);
+    } else if (e.field_name === 'spouses') {
+      await applySpousesChange(e.person_id, e.peer_person_id, toTreeId);
+    } else {
+      await applyFieldChange(e.peer_person_id, e.field_name, e.new_value, toTreeId);
+    }
   } else if (e.kind === 'deletion' && e.peer_person_id) {
-    await withTransaction(async (conn) => {
-      await conn.query('UPDATE persons SET is_deleted = 1, updated_at = ? WHERE id = ?', [
-        utcNow(), e.peer_person_id,
-      ]);
-      await logChangeIn(conn, {
-        treeId: toTreeId, personId: e.peer_person_id!, actorId: null, op: 'delete',
-        oldValue: e.person_name,
-      });
-    });
+    // 与手动删人同一套清理：软删人物 + 分块键 + 关系边 + 配偶，并留痕
+    await softDeletePerson(e.peer_person_id, null);
   } else if (e.kind === 'new_relation') {
     // 关系同步：两端都必须在本树有分身
     await syncRelation(e.person_id, e.from_tree_id, toTreeId);
+  } else if (e.kind === 'remove_relation') {
+    await syncRelationRemove(e.person_id, e.old_value, e.field_name, toTreeId);
   }
 
   await query("UPDATE tree_link_events SET status = 'accepted', acted_at = ? WHERE id = ?", [
@@ -429,8 +437,11 @@ async function importPerson(personId: string, fromTree: string, toTree: string):
   const p = await queryOne<{
     id: string; origin_tree_id: string | null; name: string; birth_year: number;
     birth_month: number | null; native_place: string; gender: string; email: string | null; note: string | null;
+    bio: string | null; is_alive: number; is_deleted: number; photo_key: string | null;
   }>('SELECT * FROM persons WHERE id = ?', [personId]);
   if (!p) return;
+  // 来源人物已被删除：不再把逝去的记录复制过去
+  if (p.is_deleted === 1) return;
 
   // 已导入过就只补身份
   const existing = await peerOf(personId, toTree);
@@ -438,14 +449,16 @@ async function importPerson(personId: string, fromTree: string, toTree: string):
 
   const newIdVal = newId();
   const now = utcNow();
+  const copiedPhotoKey = await copyAvatar(p.photo_key, toTree, newIdVal);
+  try {
   await withTransaction(async (conn) => {
     await conn.query(
       `INSERT INTO persons
-        (id, tree_id, origin_tree_id, name, birth_year, birth_month, native_place, gender, email, note, source, is_deleted, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'fork', 0, ?, ?)`,
+        (id, tree_id, origin_tree_id, name, birth_year, birth_month, native_place, gender, email, bio, is_alive, note, photo_key, source, is_deleted, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'fork', 0, ?, ?)`,
       [
         newIdVal, toTree, p.origin_tree_id ?? fromTree, p.name, p.birth_year, p.birth_month,
-        p.native_place, p.gender, p.email, p.note, now, now,
+        p.native_place, p.gender, p.email, p.bio, p.is_alive, p.note, copiedPhotoKey, now, now,
       ],
     );
     const keys = [...new Set(blockingKeys({
@@ -484,17 +497,84 @@ async function importPerson(personId: string, fromTree: string, toTree: string):
       newValue: `来自 ${fromTree}${copiedSpouses > 0 ? `（含 ${copiedSpouses} 位配偶）` : ''}`,
     });
   });
+  } catch (e) {
+    if (copiedPhotoKey) await deleteAvatar(copiedPhotoKey);
+    throw e;
+  }
 }
 
+/** 可同步的普通字段 → persons 列名（photo / spouses 有专门处理） */
 const FIELD_COLUMN: Record<string, string> = {
   name: 'name',
   birth_year: 'birth_year',
   birth_month: 'birth_month',
-  native_place: '籍贯',
+  native_place: 'native_place',
   gender: 'gender',
   email: 'email',
+  bio: 'bio',
+  is_alive: 'is_alive',
   note: 'note',
 };
+
+/** 影响匹配分块键的字段：同步后要重建该人物的倒排索引 */
+const MATCH_FIELDS = new Set(['name', 'birth_year', 'birth_month', 'native_place', 'gender']);
+
+/** 按字段校验并转换对方传来的值；不合法直接报错，绝不把脏值写进库 */
+function coerceFieldValue(field: string, raw: string | null): string | number | null {
+  const v = raw === null || raw === '' ? null : raw;
+  switch (field) {
+    case 'name':
+    case 'native_place': {
+      const s = (v ?? '').trim();
+      if (!s || s.length > 64) throw new AppError('INVALID_SYNC_VALUE', `「${field}」同步值不合法`, 400);
+      assertStorable(s, field);
+      return s;
+    }
+    case 'birth_year': {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 1000 || n > 2200) {
+        throw new AppError('INVALID_SYNC_VALUE', '出生年同步值需为 1000-2200 的整数', 400);
+      }
+      return n;
+    }
+    case 'birth_month': {
+      if (v === null) return null;
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 1 || n > 12) {
+        throw new AppError('INVALID_SYNC_VALUE', '出生月同步值需为 1-12', 400);
+      }
+      return n;
+    }
+    case 'gender': {
+      if (v !== 'male' && v !== 'female' && v !== 'unknown') {
+        throw new AppError('INVALID_SYNC_VALUE', '性别同步值不合法', 400);
+      }
+      return v;
+    }
+    case 'is_alive': {
+      if (v !== '0' && v !== '1') throw new AppError('INVALID_SYNC_VALUE', '在世状态同步值不合法', 400);
+      return Number(v);
+    }
+    case 'email': {
+      if (v === null) return null;
+      if (v.length > 191) throw new AppError('INVALID_SYNC_VALUE', '邮箱同步值过长', 400);
+      assertStorable(v, '邮箱');
+      return v;
+    }
+    case 'bio': {
+      if (v === null) return null;
+      if (v.length > 2000) throw new AppError('INVALID_SYNC_VALUE', '简介同步值过长', 400);
+      assertStorable(v, '简介');
+      return v;
+    }
+    case 'note': {
+      if (v !== null) assertStorable(v, '备注');
+      return v;
+    }
+    default:
+      throw new AppError('INVALID_SYNC_VALUE', `字段「${field}」不支持同步`, 400);
+  }
+}
 
 async function applyFieldChange(
   peerPersonId: string,
@@ -504,10 +584,37 @@ async function applyFieldChange(
 ): Promise<void> {
   const col = FIELD_COLUMN[field];
   if (!col) return;
+  const coerced = coerceFieldValue(field, value);
   await withTransaction(async (conn) => {
     await conn.query(`UPDATE persons SET ${col} = ?, updated_at = ? WHERE id = ?`, [
-      value, utcNow(), peerPersonId,
+      coerced, utcNow(), peerPersonId,
     ]);
+    // 姓名/出生/籍贯/性别变了，匹配用的分块键必须跟着重建，否则索引与事实脱节
+    if (MATCH_FIELDS.has(field)) {
+      const [rows] = (await conn.query(
+        'SELECT id, tree_id, name, birth_year, birth_month, native_place, gender FROM persons WHERE id = ?',
+        [peerPersonId],
+      )) as unknown as [Array<{
+        id: string; tree_id: string; name: string; birth_year: number;
+        birth_month: number | null; native_place: string; gender: string;
+      }>, unknown];
+      const row = rows[0];
+      if (row) {
+        await conn.query('DELETE FROM block_keys WHERE person_id = ?', [peerPersonId]);
+        const keys = [...new Set(blockingKeys({
+          id: row.id,
+          treeId: row.tree_id,
+          name: row.name,
+          birthYear: row.birth_year,
+          birthMonth: row.birth_month ?? null,
+          nativePlace: row.native_place,
+          gender: row.gender as 'male' | 'female',
+        }))];
+        for (const key of keys) {
+          await conn.query('INSERT INTO block_keys (person_id, block_key) VALUES (?, ?)', [peerPersonId, key]);
+        }
+      }
+    }
     await logChangeIn(conn, {
       treeId, personId: peerPersonId, actorId: null, op: 'update',
       field, oldValue: null, newValue: value,
@@ -515,7 +622,98 @@ async function applyFieldChange(
   });
 }
 
-/** 关系同步：把来源树的一条关系复制到目标树，两端必须各有分身 */
+/** 头像变动同步：对方有照片就复制一份过来；对方删了照片，本树分身也删 */
+async function applyPhotoChange(
+  sourcePersonId: string,
+  peerPersonId: string,
+  newValue: string | null,
+  treeId: string,
+): Promise<void> {
+  const peer = await queryOne<{ tree_id: string; photo_key: string | null }>(
+    'SELECT tree_id, photo_key FROM persons WHERE id = ? AND is_deleted = 0',
+    [peerPersonId],
+  );
+  if (!peer) return;
+
+  if (newValue === '无照片') {
+    if (!peer.photo_key) return;
+    const oldKey = peer.photo_key;
+    await withTransaction(async (conn) => {
+      await conn.query('UPDATE persons SET photo_key = NULL, updated_at = ? WHERE id = ?', [
+        utcNow(), peerPersonId,
+      ]);
+      await logChangeIn(conn, {
+        treeId, personId: peerPersonId, actorId: null, op: 'update',
+        field: 'photo', oldValue: '有照片', newValue: '无照片',
+      });
+    });
+    await deleteAvatar(oldKey);
+    return;
+  }
+
+  const src = await queryOne<{ photo_key: string | null }>(
+    'SELECT photo_key FROM persons WHERE id = ?',
+    [sourcePersonId],
+  );
+  if (!src?.photo_key) return;
+  const newKey = await copyAvatar(src.photo_key, peer.tree_id, peerPersonId);
+  if (!newKey) return;
+  const oldKey = peer.photo_key;
+  try {
+    await withTransaction(async (conn) => {
+      await conn.query('UPDATE persons SET photo_key = ?, updated_at = ? WHERE id = ?', [
+        newKey, utcNow(), peerPersonId,
+      ]);
+      await logChangeIn(conn, {
+        treeId, personId: peerPersonId, actorId: null, op: 'update',
+        field: 'photo', oldValue: oldKey ? '有照片' : '无照片', newValue: '有照片',
+      });
+    });
+  } catch (err) {
+    await deleteAvatar(newKey);
+    throw err;
+  }
+  if (oldKey && oldKey !== newKey) await deleteAvatar(oldKey);
+}
+
+/** 配偶变动同步：以对方当前配偶列表为准，全量替换本树分身的配偶（接受即确认覆盖） */
+async function applySpousesChange(
+  sourcePersonId: string,
+  peerPersonId: string,
+  treeId: string,
+): Promise<void> {
+  const srcSpouses = await query<{
+    name: string; birth_year: number | null; native_place: string | null; gender: string;
+  }>(
+    `SELECT s.name, s.birth_year, s.native_place, s.gender
+       FROM person_spouses ps JOIN spouses s ON s.id = ps.spouse_id
+      WHERE ps.person_id = ? AND ps.is_deleted = 0 AND s.is_deleted = 0
+      ORDER BY ps.sort_order`,
+    [sourcePersonId],
+  );
+  const list: SpouseInput[] = srcSpouses.map((s) => ({
+    name: s.name,
+    birthYear: s.birth_year,
+    nativePlace: s.native_place,
+    gender: s.gender as SpouseInput['gender'],
+  }));
+  await withTransaction(async (conn) => {
+    const oldDesc = await describeSpousesIn(conn, peerPersonId);
+    await replaceSpousesIn(conn, peerPersonId, list);
+    const newDesc = await describeSpousesIn(conn, peerPersonId);
+    if (oldDesc !== newDesc) {
+      await logChangeIn(conn, {
+        treeId, personId: peerPersonId, actorId: null, op: 'update',
+        field: 'spouses', oldValue: oldDesc, newValue: newDesc,
+      });
+    }
+  });
+}
+
+/**
+ * 关系同步：把来源树的一条父/母关系复制到目标树，两端必须各有分身。
+ * 不静默覆盖：本树已有不同的父/母、或接上会成环时，报冲突让用户先自行处理。
+ */
 async function syncRelation(personId: string, fromTree: string, toTree: string): Promise<void> {
   const rels = await query<{ a_id: string; b_id: string; kind: string }>(
     `SELECT a_id, b_id, kind FROM relations
@@ -523,18 +721,56 @@ async function syncRelation(personId: string, fromTree: string, toTree: string):
     [fromTree, personId, personId],
   );
   for (const r of rels) {
+    if (r.kind !== 'parent') continue;
     const a = await peerOf(r.a_id, toTree);
     const b = await peerOf(r.b_id, toTree);
-    if (!a || !b) continue;
-    const dup = await queryOne<{ id: string }>(
-      `SELECT id FROM relations WHERE tree_id = ? AND a_id = ? AND b_id = ? AND kind = ? AND is_deleted = 0`,
-      [toTree, a, b, r.kind],
+    if (!a || !b || a === b) continue;
+
+    const existingParents = await query<{ id: string; b_id: string }>(
+      `SELECT id, b_id FROM relations
+        WHERE tree_id = ? AND a_id = ? AND kind = 'parent' AND is_deleted = 0`,
+      [toTree, a],
     );
-    if (dup) continue;
-    await query(
-      `INSERT INTO relations (id, tree_id, a_id, b_id, kind, note, is_deleted)
-       VALUES (?, ?, ?, ?, ?, NULL, 0)`,
-      [newId(), toTree, a, b, r.kind],
-    );
+    if (existingParents.some((p) => p.b_id === b)) continue; // 已有同一条边
+    if (existingParents.length > 0) {
+      throw new AppError(
+        'RELATION_CONFLICT',
+        '本树该人物已有不同的父/母，请先在「编辑关系」里处理后再接受这条变动',
+        409,
+      );
+    }
+    // 成环拦截：b 是 a 的后代时不能反过来当 a 的父/母
+    const descendants = await collectDescendants(toTree, a);
+    if (descendants.includes(b)) {
+      throw new AppError('RELATION_CYCLE', '这条父/母关系会在本树形成循环，已拒绝接受', 409);
+    }
+    // 走正常建关系入口：校验双方在本树、去重、双方留痕（可继续沿关联传播）
+    await createRelation(toTree, a, b, 'parent', null);
   }
+}
+
+/** 解除关系同步：对方删了哪条边，本树对应的那条也软删（找不到视为已删，不报错） */
+async function syncRelationRemove(
+  sourceAId: string,
+  sourceBId: string | null,
+  kind: string | null,
+  toTree: string,
+): Promise<void> {
+  if (!sourceBId || kind !== 'parent') return;
+  const a = await peerOf(sourceAId, toTree);
+  const b = await peerOf(sourceBId, toTree);
+  if (!a || !b) return;
+  const rel = await queryOne<{ id: string }>(
+    `SELECT id FROM relations
+      WHERE tree_id = ? AND a_id = ? AND b_id = ? AND kind = 'parent' AND is_deleted = 0 LIMIT 1`,
+    [toTree, a, b],
+  );
+  if (!rel) return;
+  await withTransaction(async (conn) => {
+    await conn.query('UPDATE relations SET is_deleted = 1 WHERE id = ?', [rel.id]);
+    await logChangeIn(conn, {
+      treeId: toTree, personId: a, actorId: null, op: 'relation_remove',
+      field: 'parent', oldValue: b,
+    });
+  });
 }

@@ -1,11 +1,12 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { api } from '../api.js';
 import type { LinkEventDto, TreeLinkDto } from '../api.js';
 
 interface Props {
   treeId: string;
+  links: TreeLinkDto[];
+  events: LinkEventDto[];
   onChanged: () => void;
-  onClose: () => void;
 }
 
 const KIND_LABEL: Record<LinkEventDto['kind'], string> = {
@@ -30,8 +31,10 @@ const FIELD_LABEL: Record<string, string> = {
   bio: '个人简介',
   is_alive: '状态',
   note: '备注',
+  photo: '照片',
   parent: '父/母',
   spouse: '配偶',
+  spouses: '配偶',
 };
 
 /** 布尔型字段存成 1/0，展示时换成中文 */
@@ -42,86 +45,55 @@ function valueText(field: string | null, v: string | null): string {
 }
 
 /**
- * 融合之后的关联变动。
- * notify 模式下这里只提示，接受才落到本树。
+ * 「待办事宜」里的同步变动一节：关联族谱的增量待办。
+ * 数据由 App 统一加载（与顶栏角标同源），这里只负责展示与接受/忽略/解除。
+ * notify 模式下只提示，接受才落到本树。
  */
-export default function LinkEventsPanel({ treeId, onChanged, onClose }: Props) {
-  const [links, setLinks] = useState<TreeLinkDto[]>([]);
-  const [events, setEvents] = useState<LinkEventDto[]>([]);
+export default function LinkEventsPanel({ treeId, links, events, onChanged }: Props) {
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
-  const load = async (): Promise<void> => {
-    try {
-      const [ls, es] = await Promise.all([api.listTreeLinks(treeId), api.listLinkEvents(treeId)]);
-      setLinks(ls);
-      setEvents(es);
-    } catch {
-      setErr('加载关联变动失败');
-    }
-  };
-
-  useEffect(() => {
-    void load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [treeId]);
-
   const act = async (id: string, fn: () => Promise<unknown>): Promise<void> => {
     setBusy(id);
+    setErr(null);
     try {
       await fn();
-      await load();
       onChanged();
-    } catch {
-      setErr('操作失败');
+    } catch (e) {
+      setErr(e instanceof Error && e.message ? e.message : '操作失败');
     } finally {
       setBusy(null);
     }
   };
 
+  if (links.length === 0) return null;
+
   return (
-    <>
-      <div className="mb-3 flex items-center justify-between">
-        <h2 className="text-sm font-semibold">关联变动</h2>
-        <button type="button" onClick={onClose} className="text-xs text-slate-500">
-          关闭
-        </button>
-      </div>
+    <div className="mt-4">
+      <div className="mb-2 text-xs font-medium text-slate-500">同步变动</div>
 
-      {links.length === 0 && (
-        <p className="py-6 text-center text-xs text-slate-400">
-          还没有关联的族谱。
-          <br />
-          与别人确认融合后这里会出现；自己账号下的几棵树各管各的，不互相提示。
-        </p>
-      )}
-
-      {links.length > 0 && (
-        <div className="mb-3 space-y-1.5">
-          {links.map((l) => (
-            <div
-              key={l.id}
-              className="flex items-center justify-between rounded border border-slate-200 px-2 py-1.5 text-[11px]"
+      <div className="mb-3 space-y-1.5">
+        {links.map((l) => (
+          <div
+            key={l.id}
+            className="flex items-center justify-between rounded border border-slate-200 px-2 py-1.5 text-[11px]"
+          >
+            <span className="text-slate-700">与《{l.peerTitle}》保持同步</span>
+            <button
+              type="button"
+              className="text-slate-400 hover:text-red-600"
+              onClick={() => void act(l.id, () => api.revokeTreeLink(l.id, treeId))}
             >
-              <span className="text-slate-700">与《{l.peerTitle}》保持同步</span>
-              <button
-                type="button"
-                className="text-slate-400 hover:text-red-600"
-                onClick={() =>
-                  void act(l.id, () => api.revokeTreeLink(l.id, treeId))
-                }
-              >
-                解除
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
+              解除
+            </button>
+          </div>
+        ))}
+      </div>
 
       {err && <p className="mb-2 text-[11px] text-red-600">{err}</p>}
 
-      {links.length > 0 && events.length === 0 && (
-        <p className="py-6 text-center text-xs text-slate-400">对方没有新的变化</p>
+      {events.length === 0 && (
+        <p className="py-4 text-center text-xs text-slate-400">对方没有新的变化</p>
       )}
 
       <ul className="space-y-2">
@@ -179,6 +151,6 @@ export default function LinkEventsPanel({ treeId, onChanged, onClose }: Props) {
           </li>
         ))}
       </ul>
-    </>
+    </div>
   );
 }

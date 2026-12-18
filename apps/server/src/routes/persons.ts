@@ -2,6 +2,13 @@ import type { FastifyPluginAsync } from 'fastify';
 import type { Gender } from '@familytree/core';
 import { query } from '../db/pool.js';
 import { requireUser } from '../lib/auth.js';
+import {
+  deleteAvatar,
+  parseAvatarDataUrl,
+  photoUrlOf,
+  readAvatar,
+  saveAvatar,
+} from '../lib/photo-storage.js';
 import { onTreeChanged, onTreeTouched } from '../queue/match-queue.js';
 import {
   collectDescendants,
@@ -11,11 +18,12 @@ import {
   softDeletePerson,
   toDomain,
   updatePerson,
+  updatePersonPhotoKey,
 } from '../repos/persons.js';
 import type { PersonInput } from '../repos/persons.js';
 import { listSpousesByTree } from '../repos/spouses.js';
 import { assertCanRead, assertCanWrite } from '../repos/trees.js';
-import { listChanges } from '../services/change-log.js';
+import { listChanges, logChange } from '../services/change-log.js';
 import { identityOfPerson, membersOfIdentity } from '../services/identity-service.js';
 
 export const personRoutes: FastifyPluginAsync = async (app) => {
@@ -48,6 +56,7 @@ export const personRoutes: FastifyPluginAsync = async (app) => {
         phone: r.phone,
         alive: r.is_alive !== 0,
         note: r.note,
+        photoUrl: photoUrlOf(r.id, r.photo_key),
         originTreeId: origin,
         originTreeTitle: titleOf.get(origin) ?? '',
         fromOtherTree: origin !== r.tree_id,
@@ -92,7 +101,7 @@ export const personRoutes: FastifyPluginAsync = async (app) => {
     await onTreeChanged(person.id);
 
     reply.code(201);
-    return person;
+    return { ...person, photoUrl: null };
   });
 
   /** 更新人物，重建分块键后重新匹配 */
@@ -125,7 +134,7 @@ export const personRoutes: FastifyPluginAsync = async (app) => {
     }, user.id);
 
     await onTreeChanged(person.id);
-    return person;
+    return { ...person, photoUrl: photoUrlOf(person.id, existing.photo_key) };
   });
 
   /**
@@ -169,7 +178,84 @@ export const personRoutes: FastifyPluginAsync = async (app) => {
       throw Object.assign(new Error('人物不存在'), { code: 'NOT_FOUND', statusCode: 404 });
     }
     await assertCanRead(row.tree_id, user.id);
-    return toDomain(row);
+    return { ...toDomain(row), photoUrl: photoUrlOf(row.id, row.photo_key) };
+  });
+
+  /** 上传/更换人物头像：客户端已裁成 240×240 JPEG，服务端校验后落盘 */
+  app.put<{ Params: { personId: string }; Body: { image?: unknown } }>(
+    '/persons/:personId/photo',
+    async (req) => {
+      const user = await requireUser(req);
+      const row = await findPersonRow(req.params.personId);
+      if (!row) {
+        throw Object.assign(new Error('人物不存在'), { code: 'NOT_FOUND', statusCode: 404 });
+      }
+      await assertCanWrite(row.tree_id, user.id);
+
+      const bytes = parseAvatarDataUrl(req.body?.image);
+      const newKey = await saveAvatar(row.tree_id, row.id, bytes);
+      try {
+        await updatePersonPhotoKey(row.id, newKey);
+      } catch (e) {
+        await deleteAvatar(newKey);
+        throw e;
+      }
+      const oldKey = row.photo_key;
+      if (oldKey && oldKey !== newKey) await deleteAvatar(oldKey);
+      await logChange({
+        treeId: row.tree_id,
+        personId: row.id,
+        actorId: user.id,
+        op: 'update',
+        field: 'photo',
+        oldValue: oldKey ? '有照片' : '无照片',
+        newValue: '有照片',
+      });
+      return { ok: true, photoUrl: photoUrlOf(row.id, newKey) };
+    },
+  );
+
+  /** 读取人物头像（需登录且有该树的读权限；<img> 同源请求自动带 cookie） */
+  app.get<{ Params: { personId: string } }>('/persons/:personId/photo', async (req, reply) => {
+    const user = await requireUser(req);
+    const row = await findPersonRow(req.params.personId);
+    if (!row) {
+      throw Object.assign(new Error('人物不存在'), { code: 'NOT_FOUND', statusCode: 404 });
+    }
+    await assertCanRead(row.tree_id, user.id);
+    const bytes = await readAvatar(row.photo_key);
+    if (!bytes) {
+      throw Object.assign(new Error('照片不存在'), { code: 'PHOTO_NOT_FOUND', statusCode: 404 });
+    }
+    // URL 带版本参数，换图即换 URL；私人图片只允许浏览器私有缓存
+    reply.header('Cache-Control', 'private, max-age=86400');
+    reply.type('image/jpeg');
+    return reply.send(bytes);
+  });
+
+  /** 移除人物头像（清空 photo_key 并删除文件） */
+  app.delete<{ Params: { personId: string } }>('/persons/:personId/photo', async (req) => {
+    const user = await requireUser(req);
+    const row = await findPersonRow(req.params.personId);
+    if (!row) {
+      throw Object.assign(new Error('人物不存在'), { code: 'NOT_FOUND', statusCode: 404 });
+    }
+    await assertCanWrite(row.tree_id, user.id);
+    const oldKey = row.photo_key;
+    if (oldKey) {
+      await updatePersonPhotoKey(row.id, null);
+      await deleteAvatar(oldKey);
+      await logChange({
+        treeId: row.tree_id,
+        personId: row.id,
+        actorId: user.id,
+        op: 'update',
+        field: 'photo',
+        oldValue: '有照片',
+        newValue: '无照片',
+      });
+    }
+    return { ok: true };
   });
 
   /** 同一人的其他分身：这个人在别的族谱里也有记录时列出来 */

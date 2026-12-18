@@ -26,14 +26,14 @@ function readSessionToken(req: FastifyRequest): string | null {
   return null;
 }
 
-/** 解析并挂载当前用户（不强制登录） */
+/** 解析并挂载当前用户（不强制登录）；密码版本不匹配的旧会话视为未登录 */
 export async function attachUser(req: FastifyRequest): Promise<void> {
   const token = readSessionToken(req);
   if (!token) return;
-  const userId = verifySession(token);
-  if (!userId) return;
-  const user = await getUserById(userId);
-  if (user) req.user = user;
+  const session = verifySession(token);
+  if (!session) return;
+  const user = await getUserById(session.userId);
+  if (user && user.pw_version === session.pwVersion) req.user = user;
 }
 
 /** 强制登录，未登录抛 401 */

@@ -4,6 +4,7 @@ import { newId, utcNow } from '../lib/crypto.js';
 import { refreshTreeRoot } from './root-service.js';
 import { logChangeIn } from './change-log.js';
 import { copySpousesIn, countSpousesIn } from '../repos/spouses.js';
+import { copyAvatar, deleteAvatar } from '../lib/photo-storage.js';
 
 interface PersonCopyRow {
   id: string;
@@ -17,6 +18,7 @@ interface PersonCopyRow {
   bio: string | null;
   is_alive: number;
   note: string | null;
+  photo_key: string | null;
 }
 
 interface RelationCopyRow {
@@ -60,7 +62,7 @@ export async function forkTreeInto(
   if (done) return { copied: false, persons: 0, relations: 0, spouses: 0 };
 
   const persons = await query<PersonCopyRow>(
-    `SELECT id, origin_tree_id, name, birth_year, birth_month, native_place, gender, email, bio, is_alive, note
+    `SELECT id, origin_tree_id, name, birth_year, birth_month, native_place, gender, email, bio, is_alive, note, photo_key
        FROM persons
       WHERE is_deleted = 0
         AND (origin_tree_id = ? OR (origin_tree_id IS NULL AND tree_id = ?))`,
@@ -108,14 +110,30 @@ export async function forkTreeInto(
     );
   };
 
+  const copiedPhotoKeys: string[] = [];
+  /** 目标树里已有同身份分身、直接复用而没有新建的人物（来源 id 集合） */
+  const reusedSourceIds = new Set<string>();
+
+  try {
   await withTransaction(async (conn) => {
-    // 1) 锚点：两边被判定为同一个人的两个节点，归入同一个身份
-    let anchorIdentity =
-      identOf.get(anchorSourcePersonId) ?? identOf.get(anchorTargetPersonId) ?? null;
+    // 1) 锚点：两边被判定为同一个人的两个节点，归入同一个身份。
+    //    两边此前各有不同身份档案时（多树先后融合过），把来源身份并入目标身份，
+    //    避免同一个人长期挂着两份档案、后续对位产生歧义。
+    const srcAnchorIdent = identOf.get(anchorSourcePersonId) ?? null;
+    const tgtAnchorIdent = identOf.get(anchorTargetPersonId) ?? null;
+    let anchorIdentity = tgtAnchorIdent ?? srcAnchorIdent;
     if (!anchorIdentity) {
       anchorIdentity = newId();
       await conn.query('INSERT INTO identities (id, created_at) VALUES (?, ?)', [anchorIdentity, now]);
       newIdentities += 1;
+    } else if (srcAnchorIdent && tgtAnchorIdent && srcAnchorIdent !== tgtAnchorIdent) {
+      await conn.query('UPDATE identity_members SET identity_id = ? WHERE identity_id = ?', [
+        tgtAnchorIdent, srcAnchorIdent,
+      ]);
+      await conn.query('DELETE FROM identities WHERE id = ?', [srcAnchorIdent]);
+      for (const [pid, ident] of identOf) {
+        if (ident === srcAnchorIdent) identOf.set(pid, tgtAnchorIdent);
+      }
     }
     await bind(conn, anchorTargetPersonId, anchorIdentity, targetTreeId);
     await bind(conn, anchorSourcePersonId, anchorIdentity, sourceTreeId);
@@ -126,16 +144,84 @@ export async function forkTreeInto(
       copiedSpouses += await copySpousesIn(conn, anchorSourcePersonId, anchorTargetPersonId);
     }
 
-    // 2) 其余人物：每个副本与它的来源记录归入同一身份
+    // 锚点本身不新建节点：仅当目标锚点还没头像时，把来源头像复制一份过来
+    const anchorSource = persons.find((p) => p.id === anchorSourcePersonId);
+    if (anchorSource?.photo_key) {
+      const [targetRows] = (await conn.query(
+        'SELECT photo_key FROM persons WHERE id = ?',
+        [anchorTargetPersonId],
+      )) as unknown as [{ photo_key: string | null }[], unknown];
+      if (!targetRows[0]?.photo_key) {
+        const newPhotoKey = await copyAvatar(anchorSource.photo_key, targetTreeId, anchorTargetPersonId);
+        if (newPhotoKey) {
+          copiedPhotoKeys.push(newPhotoKey);
+          await conn.query(
+            'UPDATE persons SET photo_key = ?, updated_at = ? WHERE id = ?',
+            [newPhotoKey, now, anchorTargetPersonId],
+          );
+          await logChangeIn(conn, {
+            treeId: targetTreeId,
+            personId: anchorTargetPersonId,
+            actorId: null,
+            op: 'update',
+            field: 'photo',
+            oldValue: '无照片',
+            newValue: '有照片',
+          });
+        }
+      }
+    }
+
+    // 2) 其余人物：目标树里已有同身份分身的直接复用（三角融合不产生重复人物），
+    //    没有的才新建副本，并与来源记录归入同一身份
     for (const p of persons) {
       if (p.id === anchorSourcePersonId) continue; // 锚点复用 target 已有节点
+
+      const sourceIdentity = identOf.get(p.id) ?? null;
+      if (sourceIdentity) {
+        const [existingRows] = (await conn.query(
+          `SELECT m.person_id FROM identity_members m
+             JOIN persons pp ON pp.id = m.person_id AND pp.is_deleted = 0
+            WHERE m.identity_id = ? AND m.tree_id = ?
+            ORDER BY m.created_at ASC LIMIT 1`,
+          [sourceIdentity, targetTreeId],
+        )) as unknown as [{ person_id: string }[], unknown];
+        const existingId = existingRows[0]?.person_id ?? null;
+        if (existingId && existingId !== p.id) {
+          // 复用已有分身：不新建人物；配偶/头像只在目标缺失时补齐，不覆盖
+          idMap.set(p.id, existingId);
+          reusedSourceIds.add(p.id);
+          if ((await countSpousesIn(conn, existingId)) === 0) {
+            copiedSpouses += await copySpousesIn(conn, p.id, existingId);
+          }
+          if (p.photo_key) {
+            const [photoRows] = (await conn.query(
+              'SELECT photo_key FROM persons WHERE id = ?',
+              [existingId],
+            )) as unknown as [{ photo_key: string | null }[], unknown];
+            if (!photoRows[0]?.photo_key) {
+              const key = await copyAvatar(p.photo_key, targetTreeId, existingId);
+              if (key) {
+                copiedPhotoKeys.push(key);
+                await conn.query('UPDATE persons SET photo_key = ?, updated_at = ? WHERE id = ?', [
+                  key, now, existingId,
+                ]);
+              }
+            }
+          }
+          continue;
+        }
+      }
+
       const pid = idMap.get(p.id)!;
+      const copiedPhotoKey = await copyAvatar(p.photo_key, targetTreeId, pid);
+      if (copiedPhotoKey) copiedPhotoKeys.push(copiedPhotoKey);
       // 融合只带族谱信息：联系电话与详细地址属于隐私，不随合谱复制出去；
-      // 简介与生死状态跟着人走，邮箱/备注保持原有复制行为
+      // 简介与生死状态跟着人走，邮箱/备注保持原有复制行为；头像物理复制一份独立文件
       await conn.query(
         `INSERT INTO persons
-          (id, tree_id, origin_tree_id, name, birth_year, birth_month, native_place, gender, email, bio, is_alive, note, source, is_deleted, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'fork', 0, ?, ?)`,
+          (id, tree_id, origin_tree_id, name, birth_year, birth_month, native_place, gender, email, bio, is_alive, note, photo_key, source, is_deleted, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'fork', 0, ?, ?)`,
         [
           pid,
           targetTreeId,
@@ -149,6 +235,7 @@ export async function forkTreeInto(
           p.bio,
           p.is_alive,
           p.note,
+          copiedPhotoKey,
           now,
           now,
         ],
@@ -181,8 +268,15 @@ export async function forkTreeInto(
     for (const r of relations) {
       const a = idMap.get(r.a_id);
       const b = idMap.get(r.b_id);
-      if (!a || !b) continue;
+      if (!a || !b || a === b) continue;
       if (r.kind !== 'parent' && r.kind !== 'spouse') continue;
+      // 复用分身时目标树可能已有同一条边，去重避免重复关系
+      const [dupRows] = (await conn.query(
+        `SELECT id FROM relations
+          WHERE tree_id = ? AND a_id = ? AND b_id = ? AND kind = ? AND is_deleted = 0 LIMIT 1`,
+        [targetTreeId, a, b, r.kind],
+      )) as unknown as [{ id: string }[], unknown];
+      if (dupRows.length > 0) continue;
       await conn.query(
         `INSERT INTO relations (id, tree_id, a_id, b_id, kind, note, is_deleted)
          VALUES (?, ?, ?, ?, ?, ?, 0)`,
@@ -196,9 +290,9 @@ export async function forkTreeInto(
       [targetTreeId, sourceTreeId, persons.length, now],
     );
 
-    // 复制进来的人各留一条变更记录，标明来自哪棵树
+    // 新建的副本各留一条变更记录，标明来自哪棵树；复用已有分身的不记（人没变）
     for (const p of persons) {
-      if (p.id === anchorSourcePersonId) continue;
+      if (p.id === anchorSourcePersonId || reusedSourceIds.has(p.id)) continue;
       await logChangeIn(conn, {
         treeId: targetTreeId,
         personId: idMap.get(p.id)!,
@@ -208,6 +302,11 @@ export async function forkTreeInto(
       });
     }
   });
+  } catch (e) {
+    // 事务失败：清掉本次已落盘的头像副本，避免产生孤儿文件
+    for (const key of copiedPhotoKeys) await deleteAvatar(key);
+    throw e;
+  }
 
   await refreshTreeRoot(targetTreeId);
 

@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { PersonDto, PersonInput, SpouseInput } from '../api.js';
+import PersonPhotoSlot from './PersonPhotoSlot.js';
 
 interface PersonFormProps {
   initial?: PersonDto | null;
@@ -84,6 +85,14 @@ export default function PersonForm({ initial, onSubmit, onCancel }: PersonFormPr
 
   return (
     <div className="space-y-3">
+      <div className="flex items-center gap-3 rounded-md border border-slate-200 bg-slate-50 p-2">
+        <PersonPhotoSlot person={initial ?? null} />
+        <div className="min-w-0 text-[11px] leading-relaxed text-slate-500">
+          <div className="text-xs font-medium text-slate-700">人物照片</div>
+          <div>{initial ? '照片在详情页上传或更换' : '先保存人物，再上传头像'}</div>
+        </div>
+      </div>
+
       <label className="block text-xs text-slate-600">
         姓名 <span className="text-red-500">*</span>
         <input value={name} onChange={(e) => setName(e.target.value)} className={field} />
